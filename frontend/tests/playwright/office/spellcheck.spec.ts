@@ -1,5 +1,6 @@
 import { test, expect, type FrameLocator } from "../test-setup";
 import { getEditorFrame, warmDemoFile, waitForEditorInteractive, waitForEditorReady } from "../editor";
+import { waitForLiveDictionary, type SpellWorker } from "../spell-worker-ready";
 import { inflateSync } from "node:zlib";
 
 test.describe.configure({ mode: "serial" });
@@ -60,21 +61,19 @@ function pngRedPixelCount(png: Buffer): number {
 }
 
 async function enableSpellcheckProbe(frame: FrameLocator): Promise<void> {
-  await expect
-    .poll(
-      async () =>
-        frame.locator("body").evaluate(() => {
-          const api = (window as { Asc?: { editor?: Record<string, unknown> } }).Asc?.editor;
-          const worker = api?.SpellCheckApi as { worker?: { getLanguages?: () => string[] } } | undefined;
-          return Boolean(
-            api &&
-              typeof api.SpellCheck_CallBack === "function" &&
-              (worker?.worker?.getLanguages?.().length ?? 0) > 0,
-          );
-        }),
-      { timeout: 45_000 },
-    )
-    .toBe(true);
+  const body = frame.locator("body");
+  await expect.poll(() => body.evaluate(() => {
+    const api = (window as { Asc?: { editor?: Record<string, unknown> } }).Asc?.editor;
+    const worker = (api?.SpellCheckApi as { worker?: SpellWorker } | undefined)?.worker;
+    return typeof api?.SpellCheck_CallBack === "function" &&
+      typeof worker?.command === "function" && typeof worker.oncommand === "function";
+  }), { message: "the editor must initialize the spellcheck worker transport", timeout: 45_000 }).toBe(true);
+
+  // Consume the probe response at the transport; only document hits reach the editor.
+  await body.evaluate(waitForLiveDictionary, {
+    probeId: "__playwright_readiness_" + Math.random().toString(36).slice(2),
+    language: 1033, control: "document", misspelling: SAMPLE_MISSPELLING, timeoutMs: 30_000,
+  });
 
   await frame.locator("body").evaluate(() => {
     const w = window as {
@@ -137,7 +136,7 @@ async function selectWordViaSearch(frame: FrameLocator, word: string): Promise<v
   await frame.locator("#search-bar-close, #search-adv-close").first().click({ timeout: 2_000 }).catch(() => {});
 }
 
-test("browser spellcheck marks misspelled words", async ({ page, request }) => {
+test("browser spellcheck marks misspelled words", async ({ page, request }, info) => {
   const dicRes = await request.get("/dictionaries/en_US/en_US.dic");
   expect(dicRes.status()).toBe(200);
   const deRes = await request.get("/dictionaries/de_DE/de_DE.dic");
@@ -166,21 +165,6 @@ test("browser spellcheck marks misspelled words", async ({ page, request }) => {
 
   const frame = getEditorFrame(page, "word");
 
-  await expect
-    .poll(
-      async () =>
-        frame
-          .locator("body")
-          .evaluate(() =>
-            Boolean(
-              (window as { Asc?: { editor?: { SpellCheckApi?: { worker?: unknown } } } }).Asc?.editor
-                ?.SpellCheckApi?.worker,
-            ),
-          ),
-      { timeout: 45_000 },
-    )
-    .toBe(true);
-
   await enableSpellcheckProbe(frame);
 
   await expect
@@ -189,7 +173,7 @@ test("browser spellcheck marks misspelled words", async ({ page, request }) => {
         const hits = await readWorkerHits(frame);
         return hits.some((h) => h.word.includes(SAMPLE_MISSPELLING) && h.correct === false);
       },
-      { timeout: 90_000, intervals: [500, 1000, 2000, 3000] },
+      { message: "the live dictionary must classify the actual document token", timeout: 60_000, intervals: [500, 1000, 2000, 3000] },
     )
     .toBe(true);
 
@@ -197,7 +181,7 @@ test("browser spellcheck marks misspelled words", async ({ page, request }) => {
   await selectWordViaSearch(frame, SAMPLE_MISSPELLING);
 
   const editor = frame.locator("#editor_sdk, #id_view, #id_main").first();
-  const screenshotPath = "test-results/spellcheck-underline.png";
+  const screenshotPath = info.outputPath("spellcheck-underline.png");
   const screenshot = await editor.screenshot({ path: screenshotPath });
   const redUnderlinePixels = pngRedPixelCount(screenshot);
   expect(

@@ -150,10 +150,8 @@ func TestSessionSwitchIndependentDocKeys(t *testing.T) {
 
 	csv.onConnect(nil, false)
 	csv.startOpen(opener, authRequest{Open: &openCmd{Command: "open", Format: "csv"}}, "http://localhost")
-	waitForOpenComplete(t, opener, 3)
-
-	if opener.callCount() != 3 {
-		t.Fatalf("open calls = %d, want 3 across csv/docx switch with csv reload", opener.callCount())
+	if opener.callCount() != 2 || csv.openInProgress() {
+		t.Fatalf("open calls = %d, want 2: returning to an active CSV transport must not reopen it", opener.callCount())
 	}
 }
 
@@ -329,13 +327,13 @@ func TestHasActiveDocumentSession(t *testing.T) {
 	}
 	sess := getSession(defaultSessionID, "ppt-key", ParseBuild("9.3.4"), "")
 	sess.mu.Lock()
-	sess.openStarted = true
+	sess.openActive = 1
 	sess.mu.Unlock()
 	if !HasActiveDocumentSession("ppt-key") {
-		t.Fatal("expected openStarted session to count as active")
+		t.Fatal("expected in-flight open to count as active")
 	}
 	sess.mu.Lock()
-	sess.openStarted = false
+	sess.openActive = 0
 	sess.documentOpened = true
 	sess.mu.Unlock()
 	if !HasActiveDocumentSession("ppt-key") {

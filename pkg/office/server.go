@@ -84,24 +84,31 @@ func (s *Server) Debug() bool {
 	return s.opts.Debug
 }
 
-// ResetCoauthoringSession clears in-memory coauthoring state for a document key.
-// Demo uses this on each viewer page load so transport reconnect is not treated as reload.
-func (s *Server) ResetCoauthoringSession(docKey string) {
-	ws.ClearDocumentSession(docKey)
-}
+// ResetCoauthoringSession is retained for source compatibility. It cannot
+// revoke an editor or clear changes.
+//
+// Deprecated: Editor configuration no longer requires an explicit reset.
+func (s *Server) ResetCoauthoringSession(_ string) {}
 
 // RegisterDocumentSession stores integrator metadata from coauthoring auth (external integrators).
 func (s *Server) RegisterDocumentSession(docKey, callbackURL, fileType, documentURL, userID string) {
 	if docKey == "" {
 		return
 	}
-	s.sessions.UpsertDoc(session.Document{
+	s.sessions.RegisterRevision(session.Document{
 		Key:         docKey,
 		CallbackURL: callbackURL,
 		FileType:    fileType,
 		URL:         documentURL,
 		UserID:      userID,
 	})
+}
+
+// RegisteredDocumentSource exposes the authoritative revision mapping to the
+// coauthoring handler, independently of any editor-provided open request.
+func (s *Server) RegisteredDocumentSource(docKey string) (string, string, bool) {
+	doc, found := s.sessions.Lookup(docKey)
+	return doc.URL, doc.FileType, found
 }
 
 // Mount registers an additional handler on the document server mux.
@@ -129,14 +136,18 @@ func (s *Server) BuildEditorConfig(ctx context.Context, req config.EditorRequest
 	if req.DocumentKey == "" {
 		return nil, errors.New("office: document key is required")
 	}
-	ws.ClearDocumentSession(req.DocumentKey)
-	s.sessions.UpsertDoc(session.Document{
+	registered := s.sessions.RegisterRevision(session.Document{
 		Key:         req.DocumentKey,
 		Path:        req.StoragePath,
 		URL:         req.DocumentURL,
 		FileType:    req.FileType,
 		CallbackURL: req.CallbackURL,
 	})
+
+	// Use the registered revision, not a changed source or sink from a refresh.
+	req.DocumentURL = registered.URL
+	req.FileType = registered.FileType
+	req.CallbackURL = registered.CallbackURL
 
 	// The signed token is emitted even when JWT verification is disabled.
 	//
@@ -368,7 +379,7 @@ func (s *Server) handleSessionReset(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "key query parameter is required", http.StatusBadRequest)
 		return
 	}
-	ws.ClearDocumentSession(key)
+	// Legacy callers may still POST on every config request. Never revoke a writer here.
 	w.WriteHeader(http.StatusNoContent)
 }
 

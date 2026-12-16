@@ -51,19 +51,20 @@ func TestPollingHandshake(t *testing.T) {
 
 func TestPollingConnectAndLicense(t *testing.T) {
 	h := testHandler(t)
+	sid := handshakeSID(t, h, "key")
 
-	post := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(`40`))
+	post := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(`40`))
 	postRec := httptest.NewRecorder()
 	h.ServePath(postRec, post, "/doc/key/c")
 	if postRec.Body.String() != "ok" {
 		t.Fatalf("post ack = %q", postRec.Body.String())
 	}
 
-	get := httptest.NewRequest(http.MethodGet, "/?EIO=4&transport=polling&sid=go-office&t=abc", nil)
+	get := httptest.NewRequest(http.MethodGet, "/?EIO=4&transport=polling&sid="+sid+"&t=abc", nil)
 	getRec := httptest.NewRecorder()
 	h.ServePath(getRec, get, "/doc/key/c")
 	body := getRec.Body.String()
-	if !strings.Contains(body, `40{"sid":"go-office"}`) {
+	if !strings.Contains(body, `40{"sid":"`+sid+`"}`) {
 		t.Fatalf("namespace ack missing: %q", body)
 	}
 	if !strings.Contains(body, `"type":"license"`) {
@@ -80,7 +81,7 @@ func TestPollingConnectAndLicense(t *testing.T) {
 	}
 
 	// Second poll with nothing queued returns noop when PollHold=0.
-	get2 := httptest.NewRequest(http.MethodGet, "/?EIO=4&transport=polling&sid=go-office&t=def", nil)
+	get2 := httptest.NewRequest(http.MethodGet, "/?EIO=4&transport=polling&sid="+sid+"&t=def", nil)
 	getRec2 := httptest.NewRecorder()
 	h.ServePath(getRec2, get2, "/doc/key/c")
 	if getRec2.Body.String() != "6" {
@@ -97,15 +98,16 @@ func TestPollingAuthResponse(t *testing.T) {
 		OpenHook: opener,
 	})
 	h.PollHold = 0
+	sid := handshakeSID(t, h, "key")
 
 	authBody := `42["message",{"type":"auth","docid":"key","user":{"id":"demo","username":"Demo"},"openCmd":{"c":"open","id":"key","format":"doc","url":"http://localhost/f.doc"}}]`
-	authPost := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(authBody))
+	authPost := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(authBody))
 	h.ServePath(httptest.NewRecorder(), authPost, "/doc/key/c")
 
 	deadline := time.Now().Add(2 * time.Second)
 	var body string
 	for time.Now().Before(deadline) {
-		body = pollingGet(t, h, "key", "go-office")
+		body = pollingGet(t, h, "key", sid)
 		if strings.Contains(body, `"type":"auth"`) {
 			break
 		}
@@ -139,23 +141,24 @@ func TestPollingReloadSameCSVResendsAuth(t *testing.T) {
 	h.PollHold = 0
 
 	csvKey := "0c799d3dbda398a50f7077f6f3c3de7cb9110610d27e9318951de50ec9788e47"
+	sid := handshakeSID(t, h, csvKey)
 	connectAuth := `40{"data":{"type":"auth","docid":"` + csvKey + `","user":{"id":"demo-user","username":"Demo User"},"openCmd":{"c":"open","id":"` + csvKey + `","format":"csv","url":"http://localhost/sample.csv"}}}`
 
 	postReload := func() {
-		req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(connectAuth))
+		req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(connectAuth))
 		h.ServePath(httptest.NewRecorder(), req, "/doc/"+csvKey+"/c")
 	}
 
 	// First load uses Engine.IO packet 40 with embedded auth + openCmd (browser reload shape).
 	postReload()
-	waitDocumentOpen(t, h, csvKey, "go-office")
+	waitDocumentOpen(t, h, csvKey, sid)
 	if opener.count(csvKey) != 1 {
 		t.Fatalf("first open calls = %d, want 1", opener.count(csvKey))
 	}
 
 	// Same hardcoded sid + document key, as the browser does on reload.
 	postReload()
-	second := pollingGet(t, h, csvKey, "go-office")
+	second := pollingGet(t, h, csvKey, sid)
 	if !strings.Contains(second, `"type":"auth"`) {
 		t.Fatalf("reload must resend auth for the same csv key, got %q", second)
 	}
@@ -169,13 +172,6 @@ func TestPollingReloadSameCSVResendsAuth(t *testing.T) {
 		t.Fatalf("reload without clear should not open again, got %d calls", opener.count(csvKey))
 	}
 
-	// Integrator reset (BuildEditorConfig / POST session/reset).
-	ws.ClearDocumentSession(csvKey)
-	postReload()
-	waitDocumentOpen(t, h, csvKey, "go-office")
-	if opener.count(csvKey) < 2 {
-		t.Fatalf("reload after session reset must open again, got %d calls", opener.count(csvKey))
-	}
 }
 
 func TestPollingConnectThenAuthOpensOnce(t *testing.T) {
@@ -186,18 +182,18 @@ func TestPollingConnectThenAuthOpensOnce(t *testing.T) {
 		OpenHook: opener,
 	})
 	h.PollHold = 0
-
 	key := "xlsm-key"
+	sid := handshakeSID(t, h, key)
 	openBody := `{"c":"open","id":"` + key + `","format":"xlsm","url":"http://localhost/sample.xlsm"}`
 	connectAuth := `40{"data":{"type":"auth","docid":"` + key + `","user":{"id":"demo-user","username":"Demo"},"openCmd":` + openBody + `}}`
 	authMsg := `42["message",{"type":"auth","docid":"` + key + `","user":{"id":"demo-user","username":"Demo"},"openCmd":` + openBody + `}]`
 
 	post := func(body string) {
-		req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(body))
+		req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(body))
 		h.ServePath(httptest.NewRecorder(), req, "/doc/"+key+"/c")
 	}
 	poll := func() string {
-		get := httptest.NewRequest(http.MethodGet, "/?EIO=4&transport=polling&sid=go-office&t=1", nil)
+		get := httptest.NewRequest(http.MethodGet, "/?EIO=4&transport=polling&sid="+sid+"&t=1", nil)
 		rec := httptest.NewRecorder()
 		h.ServePath(rec, get, "/doc/"+key+"/c")
 		return rec.Body.String()

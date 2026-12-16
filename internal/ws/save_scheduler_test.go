@@ -75,10 +75,11 @@ func TestSaveSchedulerDebounce(t *testing.T) {
 	saver := &recordingSaver{}
 	delay := 30 * time.Millisecond
 	h := saveTestHandlerWithSaver(t, saver, delay)
+	sid := primeWriter(t, h, "key1", "test-writer")
 
 	postSave := func() {
 		body := `42["message",{"type":"saveChanges","changes":["c1"],"deleteIndex":-1}]`
-		req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(body))
+		req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(body))
 		h.ServePath(httptest.NewRecorder(), req, "/doc/key1/c")
 	}
 
@@ -105,9 +106,10 @@ func TestSaveSchedulerForceFlush(t *testing.T) {
 	saver := &recordingSaver{}
 	delay := 500 * time.Millisecond
 	h := saveTestHandlerWithSaver(t, saver, delay)
+	sid := primeWriter(t, h, "key1", "test-writer")
 
 	body := `42["message",{"type":"saveChanges","changes":["c1"],"deleteIndex":-1,"reSave":true}]`
-	req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(body))
 	h.ServePath(httptest.NewRecorder(), req, "/doc/key1/c")
 	time.Sleep(20 * time.Millisecond)
 
@@ -126,8 +128,9 @@ func TestSaveSchedulerPerKeyIsolation(t *testing.T) {
 	h := saveTestHandlerWithSaver(t, saver, delay)
 
 	for _, key := range []string{"csv-key", "docx-key"} {
+		sid := primeWriter(t, h, key, "test-writer")
 		body := `42["message",{"type":"saveChanges","changes":["c"],"deleteIndex":-1}]`
-		req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(body))
+		req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(body))
 		h.ServePath(httptest.NewRecorder(), req, "/doc/"+key+"/c")
 	}
 	time.Sleep(delay + 50*time.Millisecond)
@@ -147,12 +150,14 @@ func TestSaveSchedulerCSVStringChangesThenDocxFlush(t *testing.T) {
 	delay := 10 * time.Millisecond
 	h := saveTestHandlerWithSaver(t, saver, delay)
 
+	csvSID := primeWriter(t, h, "csv-key", "test-writer")
+	docxSID := primeWriter(t, h, "docx-key", "test-writer")
 	csvBody := `42["message",{"type":"saveChanges","changes":"[\"14;CgAAAAFiAAAA/wAAAAA=\"]","isExcel":true,"reSave":true}]`
-	csvReq := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(csvBody))
+	csvReq := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+csvSID, strings.NewReader(csvBody))
 	h.ServePath(httptest.NewRecorder(), csvReq, "/doc/csv-key/c")
 
 	docxBody := `42["message",{"type":"saveChanges","changes":["docx"],"reSave":true}]`
-	docxReq := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(docxBody))
+	docxReq := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+docxSID, strings.NewReader(docxBody))
 	h.ServePath(httptest.NewRecorder(), docxReq, "/doc/docx-key/c")
 
 	deadline := time.Now().Add(time.Second)
@@ -179,6 +184,7 @@ func TestSaveSchedulerConcurrentSaveChanges(t *testing.T) {
 	saver := &recordingSaver{}
 	delay := 40 * time.Millisecond
 	h := saveTestHandlerWithSaver(t, saver, delay)
+	sid := primeWriter(t, h, "key", "test-writer")
 
 	var wg sync.WaitGroup
 	for i := 0; i < 10; i++ {
@@ -186,7 +192,7 @@ func TestSaveSchedulerConcurrentSaveChanges(t *testing.T) {
 		go func(n int) {
 			defer wg.Done()
 			body := `42["message",{"type":"saveChanges","changes":["c"],"deleteIndex":-1}]`
-			req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(body))
+			req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(body))
 			h.ServePath(httptest.NewRecorder(), req, "/doc/key/c")
 		}(i)
 	}
@@ -210,6 +216,7 @@ func TestSaveSchedulerFlushFailureNotifiesEditor(t *testing.T) {
 		SaveDelay: &delay,
 	})
 	h.PollHold = 0
+	sid := primeWriter(t, h, "key", "test-writer")
 
 	changesDir := filepath.Join(cacheDir, "key", "changes")
 	if err := os.MkdirAll(changesDir, 0o755); err != nil {
@@ -220,12 +227,12 @@ func TestSaveSchedulerFlushFailureNotifiesEditor(t *testing.T) {
 	}
 
 	body := `42["message",{"type":"saveChanges","changes":["edit"],"deleteIndex":-1}]`
-	req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(body))
 	h.ServePath(httptest.NewRecorder(), req, "/doc/key/c")
-	time.Sleep(delay + 40 * time.Millisecond)
+	time.Sleep(delay + 40*time.Millisecond)
 
 	rec := httptest.NewRecorder()
-	h.ServePath(rec, httptest.NewRequest(http.MethodGet, "/?EIO=4&transport=polling&sid=go-office&t=fail", nil), "/doc/key/c")
+	h.ServePath(rec, httptest.NewRequest(http.MethodGet, "/?EIO=4&transport=polling&sid="+sid+"&t=fail", nil), "/doc/key/c")
 	out := rec.Body.String()
 	if !strings.Contains(out, `"type":"forceSave"`) || !strings.Contains(out, `"success":false`) {
 		t.Fatalf("expected forceSave failure packet after flush error: %q", out)
@@ -244,9 +251,10 @@ func TestSaveSchedulerFlushFailureKeepsChanges(t *testing.T) {
 		SaveDelay: &delay,
 	})
 	h.PollHold = 0
+	sid := primeWriter(t, h, "key", "test-writer")
 
 	body := `42["message",{"type":"saveChanges","changes":["testdata"],"deleteIndex":-1,"reSave":true}]`
-	req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(body))
 	h.ServePath(httptest.NewRecorder(), req, "/doc/key/c")
 	time.Sleep(delay + 30*time.Millisecond)
 
@@ -266,9 +274,10 @@ func TestSaveSchedulerAutosaveEndSaveChangesImmediate(t *testing.T) {
 	saver := &recordingSaver{}
 	delay := time.Hour
 	h := saveTestHandlerWithSaver(t, saver, delay)
+	sid := primeWriter(t, h, "key1", "test-writer")
 
 	body := `42["message",{"type":"saveChanges","changes":["c1"],"startSaveChanges":true,"endSaveChanges":true,"deleteIndex":-1}]`
-	req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(body))
 	h.ServePath(httptest.NewRecorder(), req, "/doc/key1/c")
 
 	deadline := time.Now().Add(200 * time.Millisecond)
@@ -292,13 +301,14 @@ func TestSaveSchedulerPartialWhileForceArmedStillDebounces(t *testing.T) {
 	saver := &recordingSaver{}
 	delay := 30 * time.Millisecond
 	h := saveTestHandlerWithOptions(t, saver, delay, time.Hour)
+	sid := primeWriter(t, h, "key", "test-writer")
 
-	h.ServePath(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office",
+	h.ServePath(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid,
 		strings.NewReader(`42["message",{"type":"forceSaveStart"}]`)), "/doc/key/c")
 
 	partial := `42["message",{"type":"saveChanges","changes":["c1"],"deleteIndex":-1}]`
 	for i := 0; i < 3; i++ {
-		h.ServePath(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(partial)), "/doc/key/c")
+		h.ServePath(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(partial)), "/doc/key/c")
 	}
 
 	// A partial batch arriving while a force save is armed must still be persisted by the
@@ -326,11 +336,12 @@ func TestSaveSchedulerConcurrentFlushCoalesces(t *testing.T) {
 	saver := &recordingSaver{block: make(chan struct{})}
 	delay := time.Hour
 	h := saveTestHandlerWithSaver(t, saver, delay)
+	sid := primeWriter(t, h, "key", "test-writer")
 
 	body := `42["message",{"type":"saveChanges","changes":["c1"],"reSave":true,"deleteIndex":-1}]`
-	h.ServePath(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(body)), "/doc/key/c")
+	h.ServePath(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(body)), "/doc/key/c")
 	time.Sleep(20 * time.Millisecond)
-	h.ServePath(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(body)), "/doc/key/c")
+	h.ServePath(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(body)), "/doc/key/c")
 
 	close(saver.block)
 	deadline := time.Now().Add(time.Second)

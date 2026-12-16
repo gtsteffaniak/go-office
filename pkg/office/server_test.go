@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/quantumx-apps/go-office/internal/ws"
 	"github.com/quantumx-apps/go-office/pkg/config"
 	office "github.com/quantumx-apps/go-office/pkg/office"
 )
@@ -304,31 +305,68 @@ func TestSessionResetEndpoint(t *testing.T) {
 	}
 }
 
-func TestBuildEditorConfigClearsCoauthoringSession(t *testing.T) {
+func TestEditorConfigRefreshAndLegacyResetKeepActiveRevision(t *testing.T) {
+	const key = "active-revision"
+	ws.SetActiveDocumentSessionForTest(key)
+	t.Cleanup(ws.ResetSessionsForTest)
 	srv, err := office.New(nopStorage{}, office.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = srv.BuildEditorConfig(context.Background(), config.EditorRequest{
-		DocumentKey: "clear-me",
-		Title:       "t",
-		FileType:    "docx",
-		DocumentURL: "http://example/doc",
-		CallbackURL: "http://example/cb",
-	})
+	req := config.EditorRequest{
+		DocumentKey: key, FileType: "docx", StoragePath: "original.docx",
+		DocumentURL: "http://example/doc", CallbackURL: "http://example/callback",
+		UserID: "first",
+	}
+	if _, err := srv.BuildEditorConfig(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	req.StoragePath, req.DocumentURL, req.CallbackURL, req.FileType, req.UserID =
+		"elsewhere.xlsx", "http://example/new", "http://example/different", "xlsx", "second"
+	cfg, err := srv.BuildEditorConfig(context.Background(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Second config for same key must not error; coauthoring session was cleared.
-	_, err = srv.BuildEditorConfig(context.Background(), config.EditorRequest{
-		DocumentKey: "clear-me",
-		Title:       "t",
-		FileType:    "docx",
-		DocumentURL: "http://example/doc",
-		CallbackURL: "http://example/cb",
-	})
+	doc := cfg["document"].(map[string]any)
+	editor := cfg["editorConfig"].(map[string]any)
+	if doc["url"] != "http://example/doc" || doc["fileType"] != "docx" || editor["callbackUrl"] != "http://example/callback" {
+		t.Fatalf("config refresh changed registered revision: %v", cfg)
+	}
+	if registered, ok := srv.Sessions().Get(key); !ok || registered.Path != "original.docx" {
+		t.Fatalf("storage mapping changed: %+v", registered)
+	}
+	srv.RegisterDocumentSession(key, "http://example/different", "xls", "http://example/other", "admitted-writer")
+	registered, ok := srv.Sessions().Get(key)
+	if !ok || registered.CallbackURL != "http://example/callback" || registered.FileType != "docx" ||
+		registered.URL != "http://example/doc" || registered.UserID != "admitted-writer" {
+		t.Fatalf("admitted writer may change identity, not revision routing: %+v", registered)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/session/reset?key="+key, nil))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("legacy reset status = %d", rec.Code)
+	}
+	srv.ResetCoauthoringSession(key)
+	if !ws.HasActiveDocumentSession(key) {
+		t.Fatal("config or legacy reset cleared an active editor")
+	}
+}
+
+func TestRevisionWithoutCallbackCannotAcquireOneFromEditorAuth(t *testing.T) {
+	srv, err := office.New(nopStorage{}, office.Options{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := srv.BuildEditorConfig(context.Background(), config.EditorRequest{
+		DocumentKey: "no-callback", FileType: "xlsx", StoragePath: "sample.xlsx",
+		DocumentURL: "http://example/sample.xlsx",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv.RegisterDocumentSession("no-callback", "http://example/new-callback", "docx", "http://example/other.docx", "editor")
+	doc, ok := srv.Sessions().Get("no-callback")
+	if !ok || doc.CallbackURL != "" || doc.URL != "http://example/sample.xlsx" || doc.FileType != "xlsx" || doc.UserID != "editor" {
+		t.Fatalf("editor auth changed the revision transport metadata: %+v", doc)
 	}
 }
 

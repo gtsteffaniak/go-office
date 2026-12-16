@@ -76,7 +76,7 @@ Paths are relative to `documentServerUrl` (default site root). `OFFICE_BASE_PATH
 | `/healthcheck` | GET | ✅ | ⚠️ | Body `true`. ONLYOFFICE also probes DB/Redis/broker; go-office returns `true` without those dependencies |
 | `/health` | GET | ⚠️ | ✅ | go-office JSON: `status`, `version`, `sessions`, `cacheDirs`, `cacheBytes` |
 | `/healthz` | GET | — | ✅ | Alias of `/health` (k8s convention; not ONLYOFFICE-specific) |
-| `/session/reset?key={documentKey}` | POST | — | ✅ | Clears in-memory coauthoring session for a document key before a new editor page load. Integrators that build config outside `BuildEditorConfig` (e.g. FileBrowser) should call this when minting editor config. Returns `204 No Content`. |
+| `/session/reset?key={documentKey}` | POST | — | ✅ | Deprecated compatibility no-op. Returns `204 No Content`; it does not clear sessions or revoke write access. |
 | `/info/info.json` | GET | ✅ | ✅ | `{"version":"…"}` |
 | `/api/office/demo/savestate?file={path}` | GET | — | ✅ | **go-office extension.** Last settled flush outcome for a document, for save verification without polling storage. Returns `{key, known, success, force, rolledBack, bridge, bytes, sequence, time, error}`; `known:false` means no flush has settled yet. Used by the demo viewer. |
 
@@ -149,7 +149,7 @@ Transport: Engine.IO v4 / Socket.IO. Reference: [Co-editing](https://api.onlyoff
 | `forceSaveStart` → `forceSave` | ✅ | ✅ | `messages.inProgress:true` when a flush is already running; `forceSave` after x2t completes |
 | `saveResult` (server → client) | — | ✅ | **go-office extension.** Broadcast to every session for a key when a flush settles: `{key, success, force, rolledBack, bridge, bytes, sequence, time, error}`. `sequence` increases per key so clients can discard out-of-order events. |
 | Other coauthoring messages (cursor, chat, presence, …) | ✅ | ❌ | Ignored (POST returns `ok`, no reply) |
-| Multi-user on same `key` | ✅ | ❌ | Single session per document key |
+| Multi-user on same `key` | ✅ | ❌ | One writable editor per document key and server process; competing edit sessions are refused |
 
 ### Why `saveResult` exists
 
@@ -267,6 +267,12 @@ See [migration.md](migration.md) for the full matrix. Summary:
 
 ---
 
+### Writer ownership
+
+Use a unique key per document revision and keep the storage path, source URL, format and callback URL stable for that key. Do not issue another editable key for the same backing file while an editor is active. Different keys and separate server processes do not share a writer lease. Requesting configuration does not release a writer or replace its established routing metadata. A second edit session is refused while the key has a writer. Re-authentication on the existing transport can resume editing; a different transport must present the prior writer's opaque coauthoring session ID, not just the same user ID. After the previous writer closes or its polling transport has been inactive for 90 seconds, a new writer can open only after outstanding edits are recovered. If recovery fails, the key stays blocked rather than opening a writable stale copy.
+
+This is a single-process safeguard for coauthoring, not a distributed lock or a replacement for a host's authentication and callback trust policy. Do not reuse a key for different files or run multiple document-server processes against the same writable revision without external coordination.
+
 ## 5. What “compatible” means (verdict)
 
 ### Compatible without changes
@@ -285,7 +291,7 @@ See [migration.md](migration.md) for the full matrix. Summary:
 | WOPI integrators | Use Docs API instead |
 | Legacy `/spellchecker/` Node service | Not required — browser spell-check uses `/dictionaries/` and `sdkjs/common/spell/spell/` |
 | Upstream Node.js test example app | `/example/` serves go-office's demo app (same as `/demo/`), not upstream's example |
-| Multi-user co-editing | Single editor per `key` only |
+| Multi-user co-editing | One writable editor per `key` per server process; no distributed writer lease |
 | Callback status 1 / 4 telemetry | Track sessions in host app, not document server |
 | WebSocket coauthoring | Polling only (usually automatic) |
 
@@ -330,5 +336,5 @@ See [migration.md](migration.md) for the full matrix. Summary:
 | Phase 2 | Initial matrix; FileBrowser `/converter` gap |
 | Follow-up audit | Added: legacy `.ashx` paths, WOPI, spellchecker, command subcommands, callback outbound field gaps, JWT matrix, `shardkey`, `downloadfile` partial, healthcheck semantics, coauthoring message gaps, integrator vs document-server callback direction |
 | v0.2.0 | `/converter` + `/ConvertService.ashx` implemented (sync JPG); JWT on converter; demo thumbnails; library `DiscoverAssets` / `FetchAssets` / `EnsureAssets` |
-| 2026-09 | `POST /session/reset`; `BuildEditorConfig` clears coauthoring session; demo warm; `JWT_SECRET` env fallback; reload/session tests |
+| 2026-09 | Historical session-reset behavior (now superseded); demo warm; `JWT_SECRET` env fallback; reload/session tests |
 | 2026-09 | `/example/` alias of the demo app; `saveResult` coauthoring event + `/api/office/demo/savestate` for server-driven save verification (replaces client disk polling); unified `assemblyFormatAsOrigin` rollback incl. reporting; save-error rows moved ❌ → ⚠️; fixture format-integrity checks |

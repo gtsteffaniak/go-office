@@ -52,25 +52,26 @@ func TestRejectedJWTClosesSession(t *testing.T) {
 	const secret = "test-secret"
 	docKey := "jwt-reject-key"
 	h := jwtTestHandler(t, secret)
+	sid := handshakeSID(t, h, docKey)
 
 	// The vanilla sdkjs placeholder is a plain string, not a JWT.
 	body := connectPacket(docKey, "fghhfgsjdgfjs")
 	h.ServePath(httptest.NewRecorder(),
-		httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(body)),
+		httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(body)),
 		"/doc/"+docKey+"/c")
 
 	var out string
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		out += pollingGet(t, h, docKey, "go-office")
-		if strings.Contains(out, `"type":"close"`) {
+		out += pollingGet(t, h, docKey, sid)
+		if strings.Contains(out, `"type":"drop"`) {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	if !strings.Contains(out, `"type":"close"`) {
-		t.Fatalf("expected a close packet for a rejected JWT, got %q", out)
+	if !strings.Contains(out, `"type":"drop"`) {
+		t.Fatalf("expected a drop packet for a rejected JWT, got %q", out)
 	}
 	// 4006 = c_oCloseCode.jwtError, which sdkjs surfaces as an editor error.
 	if !strings.Contains(out, "4006") {
@@ -86,23 +87,24 @@ func TestValidJWTOpensDocument(t *testing.T) {
 	const secret = "test-secret"
 	docKey := "jwt-accept-key"
 	h := jwtTestHandler(t, secret)
+	sid := handshakeSID(t, h, docKey)
 
 	body := connectPacket(docKey, signedConfigToken(t, secret, docKey))
 	h.ServePath(httptest.NewRecorder(),
-		httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(body)),
+		httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(body)),
 		"/doc/"+docKey+"/c")
 
 	var out string
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		out += pollingGet(t, h, docKey, "go-office")
+		out += pollingGet(t, h, docKey, sid)
 		if strings.Contains(out, `"type":"documentOpen"`) {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	if strings.Contains(out, `"type":"close"`) {
+	if strings.Contains(out, `"type":"drop"`) {
 		t.Fatalf("valid JWT must not be closed: %q", out)
 	}
 	if !strings.Contains(out, `"type":"documentOpen"`) {
@@ -114,23 +116,24 @@ func TestValidJWTOpensDocument(t *testing.T) {
 func TestMissingJWTFailsClosed(t *testing.T) {
 	h := jwtTestHandler(t, "test-secret")
 	docKey := "jwt-missing-key"
+	sid := handshakeSID(t, h, docKey)
 
 	body := `40{"data":{"type":"auth","docid":"` + docKey + `","user":{"id":"demo","username":"Demo"},` +
 		`"openCmd":{"c":"open","id":"` + docKey + `","format":"xlsx","url":"http://localhost/s.xlsx"}}}`
 	h.ServePath(httptest.NewRecorder(),
-		httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(body)),
+		httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(body)),
 		"/doc/"+docKey+"/c")
 
 	var out string
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		out += pollingGet(t, h, docKey, "go-office")
-		if strings.Contains(out, `"type":"close"`) {
+		out += pollingGet(t, h, docKey, sid)
+		if strings.Contains(out, `"type":"drop"`) {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !strings.Contains(out, `"type":"close"`) {
+	if !strings.Contains(out, `"type":"drop"`) {
 		t.Fatalf("missing JWT must fail closed, got %q", out)
 	}
 }
@@ -146,25 +149,72 @@ func TestJWTDisabledAllowsPlainToken(t *testing.T) {
 		OpenHook: newHookOpener(),
 	})
 	h.PollHold = 0
+	sid := handshakeSID(t, h, docKey)
 
 	body := connectPacket(docKey, "fghhfgsjdgfjs")
 	h.ServePath(httptest.NewRecorder(),
-		httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(body)),
+		httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(body)),
 		"/doc/"+docKey+"/c")
 
 	var out string
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		out += pollingGet(t, h, docKey, "go-office")
+		out += pollingGet(t, h, docKey, sid)
 		if strings.Contains(out, `"type":"documentOpen"`) {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if strings.Contains(out, `"type":"close"`) {
+	if strings.Contains(out, `"type":"drop"`) {
 		t.Fatalf("JWT disabled must not close the session: %q", out)
 	}
 	if !strings.Contains(out, `"type":"documentOpen"`) {
 		t.Fatalf("expected document to open with JWT disabled, got %q", out)
+	}
+}
+
+func TestSignedViewCannotBecomeWriter(t *testing.T) {
+	const secret = "test-secret"
+	const key = "signed-view"
+	h := jwtTestHandler(t, secret)
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"document":     map[string]any{"key": key, "permissions": map[string]any{"edit": false}},
+		"editorConfig": map[string]any{"mode": "view", "user": map[string]any{"id": "demo"}},
+	}).SignedString([]byte(secret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := handshakeSID(t, h, key)
+	postWriterPacket(h, key, sid, connectPacket(key, token))
+	var out string
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+		out += pollingGet(t, h, key, sid)
+		if strings.Contains(out, `"type":"auth"`) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !strings.Contains(out, `"view":true`) {
+		t.Fatalf("signed view mode was not preserved in auth: %s", out)
+	}
+	postWriterPacket(h, key, sid, writePacket)
+	mustDenyWriter(t, pollingGet(t, h, key, sid))
+}
+
+func TestSignedWriterIdentityIsNotOverriddenByAuthPacket(t *testing.T) {
+	const secret = "test-secret"
+	const key = "signed-identity"
+	h := jwtTestHandler(t, secret)
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"document":     map[string]any{"key": key},
+		"editorConfig": map[string]any{"user": map[string]any{"id": "other-user"}},
+	}).SignedString([]byte(secret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := handshakeSID(t, h, key)
+	postWriterPacket(h, key, sid, connectPacket(key, token)) // packet says "demo"
+	if out := pollingGet(t, h, key, sid); !strings.Contains(out, `"code":4006`) || strings.Contains(out, `"type":"auth"`) {
+		t.Fatalf("signed identity mismatch must refuse authorization: %s", out)
 	}
 }

@@ -64,10 +64,14 @@ func Middleware(logger *slog.Logger, next http.Handler) http.Handler {
 		if ws.IsCoauthoringPollingCheck(r) {
 			return
 		}
+		query := r.URL.RawQuery
+		if r.URL.Query().Has("sid") {
+			query = "<polling session omitted>"
+		}
 		logger.Debug("http",
 			"method", r.Method,
 			"path", r.URL.Path,
-			"query", r.URL.RawQuery,
+			"query", query,
 			"status", rw.status,
 			"bytes", rw.bytes,
 			"duration", time.Since(start).String(),

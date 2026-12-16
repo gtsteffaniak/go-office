@@ -80,17 +80,13 @@ func (s *blockingSaver) flushedKeys() []string {
 	return out
 }
 
-func authPostBody(format, url string) string {
-	return `42["message",{"type":"auth","docid":"` + format + `","user":{"id":"demo","username":"Demo"},"openCmd":{"c":"open","id":"` + format + `","format":"` + format + `","url":"` + url + `"}}]`
+func authPostBody(docKey, format, url string) string {
+	return `42["message",{"type":"auth","docid":"` + docKey + `","user":{"id":"demo","username":"Demo"},"openCmd":{"c":"open","id":"` + docKey + `","format":"` + format + `","url":"` + url + `"}}]`
 }
 
-func authPostRequest(format, docURL string) *http.Request {
-	return authPostRequestWithSID("go-office", format, docURL)
-}
-
-func authPostRequestWithSID(sid, format, docURL string) *http.Request {
+func authPostRequestWithSID(sid, docKey, format, docURL string) *http.Request {
 	return httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid,
-		strings.NewReader(authPostBody(format, docURL)))
+		strings.NewReader(authPostBody(docKey, format, docURL)))
 }
 
 func handshakeSID(t *testing.T, h *ws.Handler, docKey string) string {
@@ -132,7 +128,8 @@ func TestHandlerStopDrainsInFlightOpens(t *testing.T) {
 	})
 	h.PollHold = 0
 
-	h.ServePath(httptest.NewRecorder(), authPostRequest("docx", "http://localhost/sample.docx"), "/doc/blocked/c")
+	sid := handshakeSID(t, h, "blocked")
+	h.ServePath(httptest.NewRecorder(), authPostRequestWithSID(sid, "blocked", "docx", "http://localhost/sample.docx"), "/doc/blocked/c")
 
 	stopped := make(chan struct{})
 	go func() {
@@ -172,22 +169,25 @@ func TestCrossDocCSVSaveDoesNotBlockDocxOpen(t *testing.T) {
 	csvKey := "0c799d3dbda398a50f7077f6f3c3de7cb9110610d27e9318951de50ec9788e47"
 	docxKey := "2988586ab196cef36a5f56792e767183c94e8215c7bf6f773604776cdb52ac25"
 
-	csvAuth := authPostRequest("csv", "http://localhost/sample.csv")
+	csvSID := handshakeSID(t, h, csvKey)
+	csvAuth := authPostRequestWithSID(csvSID, csvKey, "csv", "http://localhost/sample.csv")
 	h.ServePath(httptest.NewRecorder(), csvAuth, "/doc/"+csvKey+"/c")
+	waitDocumentOpen(t, h, csvKey, csvSID)
 
 	saveBody := `42["message",{"type":"saveChanges","changes":["x"],"deleteIndex":-1,"reSave":true}]`
-	saveReq := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(saveBody))
+	saveReq := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+csvSID, strings.NewReader(saveBody))
 	h.ServePath(httptest.NewRecorder(), saveReq, "/doc/"+csvKey+"/c")
 
 	time.Sleep(20 * time.Millisecond)
 
-	docxAuth := authPostRequest("docx", "http://localhost/sample.docx")
+	docxSID := handshakeSID(t, h, docxKey)
+	docxAuth := authPostRequestWithSID(docxSID, docxKey, "docx", "http://localhost/sample.docx")
 	h.ServePath(httptest.NewRecorder(), docxAuth, "/doc/"+docxKey+"/c")
 
 	docxDone := make(chan struct{})
 	go func() {
 		defer close(docxDone)
-		waitDocumentOpen(t, h, docxKey, "go-office")
+		waitDocumentOpen(t, h, docxKey, docxSID)
 	}()
 
 	select {
@@ -208,7 +208,7 @@ func TestCrossDocCSVSaveDoesNotBlockDocxOpen(t *testing.T) {
 	}
 }
 
-func TestHandlerSwitchCSVThenDocxSameSid(t *testing.T) {
+func TestHandlerSwitchCSVThenDocx(t *testing.T) {
 	ws.ResetSessionsForTest()
 	opener := newHookOpener()
 	h := ws.NewWithOptions(ws.HandlerOptions{
@@ -221,11 +221,13 @@ func TestHandlerSwitchCSVThenDocxSameSid(t *testing.T) {
 	csvKey := "csv-switch"
 	docxKey := "docx-switch"
 
-	h.ServePath(httptest.NewRecorder(), authPostRequest("csv", "http://localhost/sample.csv"), "/doc/"+csvKey+"/c")
-	waitDocumentOpen(t, h, csvKey, "go-office")
+	csvSID := handshakeSID(t, h, csvKey)
+	h.ServePath(httptest.NewRecorder(), authPostRequestWithSID(csvSID, csvKey, "csv", "http://localhost/sample.csv"), "/doc/"+csvKey+"/c")
+	waitDocumentOpen(t, h, csvKey, csvSID)
 
-	h.ServePath(httptest.NewRecorder(), authPostRequest("docx", "http://localhost/sample.docx"), "/doc/"+docxKey+"/c")
-	waitDocumentOpen(t, h, docxKey, "go-office")
+	docxSID := handshakeSID(t, h, docxKey)
+	h.ServePath(httptest.NewRecorder(), authPostRequestWithSID(docxSID, docxKey, "docx", "http://localhost/sample.docx"), "/doc/"+docxKey+"/c")
+	waitDocumentOpen(t, h, docxKey, docxSID)
 
 	if opener.count(csvKey) == 0 || opener.count(docxKey) == 0 {
 		t.Fatalf("expected both documents to open, csv=%d docx=%d", opener.count(csvKey), opener.count(docxKey))
@@ -254,8 +256,8 @@ func TestHandlerIndependentTransportOutboxIsolation(t *testing.T) {
 	sidCSV := handshakeSID(t, h, csvKey)
 	sidDocx := handshakeSID(t, h, docxKey)
 
-	h.ServePath(httptest.NewRecorder(), authPostRequestWithSID(sidCSV, "csv", csvURL), "/doc/"+csvKey+"/c")
-	h.ServePath(httptest.NewRecorder(), authPostRequestWithSID(sidDocx, "docx", docxURL), "/doc/"+docxKey+"/c")
+	h.ServePath(httptest.NewRecorder(), authPostRequestWithSID(sidCSV, csvKey, "csv", csvURL), "/doc/"+csvKey+"/c")
+	h.ServePath(httptest.NewRecorder(), authPostRequestWithSID(sidDocx, docxKey, "docx", docxURL), "/doc/"+docxKey+"/c")
 	waitDocumentOpen(t, h, csvKey, sidCSV)
 	waitDocumentOpen(t, h, docxKey, sidDocx)
 
@@ -272,7 +274,7 @@ func TestHandlerIndependentTransportOutboxIsolation(t *testing.T) {
 	}
 }
 
-func TestHandlerReloadWithFreshTransportOpens(t *testing.T) {
+func TestHandlerReloadAfterWriterDisconnectOpens(t *testing.T) {
 	ws.ResetSessionsForTest()
 	opener := newHookOpener()
 	h := ws.NewWithOptions(ws.HandlerOptions{
@@ -285,8 +287,9 @@ func TestHandlerReloadWithFreshTransportOpens(t *testing.T) {
 	docURL := "http://localhost/a.docx"
 
 	sid1 := handshakeSID(t, h, docKey)
-	h.ServePath(httptest.NewRecorder(), authPostRequestWithSID(sid1, "docx", docURL), "/doc/"+docKey+"/c")
+	h.ServePath(httptest.NewRecorder(), authPostRequestWithSID(sid1, docKey, "docx", docURL), "/doc/"+docKey+"/c")
 	waitDocumentOpen(t, h, docKey, sid1)
+	postWriterPacket(h, docKey, sid1, "1")
 
 	sid2 := handshakeSID(t, h, docKey)
 	reload := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid2,
@@ -296,57 +299,6 @@ func TestHandlerReloadWithFreshTransportOpens(t *testing.T) {
 
 	if opener.count(docKey) < 2 {
 		t.Fatalf("open calls = %d, want 2 after fresh transport reload", opener.count(docKey))
-	}
-}
-
-func TestHandlerReloadAfterSessionReset(t *testing.T) {
-	ws.ResetSessionsForTest()
-	opener := newHookOpener()
-	h := ws.NewWithOptions(ws.HandlerOptions{
-		Version:  "9.3.4",
-		CacheDir: t.TempDir(),
-		OpenHook: opener,
-	})
-	h.PollHold = 0
-	docKey := "reload-ok-key"
-	docURL := "http://localhost/a.docx"
-
-	h.ServePath(httptest.NewRecorder(), authPostRequest("docx", docURL), "/doc/"+docKey+"/c")
-	waitDocumentOpen(t, h, docKey, "go-office")
-
-	ws.ClearDocumentSession(docKey)
-	reload := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office",
-		strings.NewReader(reloadConnectPacket(docKey, "docx", docURL)))
-	h.ServePath(httptest.NewRecorder(), reload, "/doc/"+docKey+"/c")
-	waitDocumentOpen(t, h, docKey, "go-office")
-
-	if opener.count(docKey) < 2 {
-		t.Fatalf("expected 2 opens after session reset reload, got %d", opener.count(docKey))
-	}
-}
-
-func TestHandlerReopenAfterFirstOpenCompletes(t *testing.T) {
-	ws.ResetSessionsForTest()
-	opener := newHookOpener()
-	h := ws.NewWithOptions(ws.HandlerOptions{
-		Version:  "9.3.4",
-		CacheDir: t.TempDir(),
-		OpenHook: opener,
-	})
-	h.PollHold = 0
-	docKey := "same-key"
-	docURL := "http://localhost/a.docx"
-
-	h.ServePath(httptest.NewRecorder(), authPostRequest("docx", docURL), "/doc/"+docKey+"/c")
-	waitDocumentOpen(t, h, docKey, "go-office")
-
-	ws.ClearDocumentSession(docKey)
-	reloadConnect := `40{"data":{"type":"auth","docid":"` + docKey + `","user":{"id":"demo","username":"Demo"},"openCmd":{"c":"open","id":"` + docKey + `","format":"docx","url":"` + docURL + `"}}}`
-	h.ServePath(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(reloadConnect)), "/doc/"+docKey+"/c")
-	waitDocumentOpen(t, h, docKey, "go-office")
-
-	if opener.count(docKey) < 2 {
-		t.Fatalf("expected 2 opens on reload, got %d", opener.count(docKey))
 	}
 }
 

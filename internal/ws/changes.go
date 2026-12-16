@@ -20,10 +20,6 @@ func maxChangeIndex(cacheDir string) (int, error) {
 	return docchanges.Count(cacheDir)
 }
 
-func clearChanges(cacheDir string) {
-	_ = docchanges.Clear(cacheDir)
-}
-
 func hasPendingChanges(cacheDir string) bool {
 	return docchanges.HasPending(cacheDir)
 }

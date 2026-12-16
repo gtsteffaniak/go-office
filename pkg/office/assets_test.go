@@ -142,7 +142,12 @@ func writeMinimalValidAssets(t *testing.T, dir string) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"spell.js", "spell.wasm"} {
-		if err := os.WriteFile(filepath.Join(spellDir, name), []byte("spell"), 0o644); err != nil {
+		payload := []byte("spell")
+		if name == "spell.js" {
+			// Synthetic bundle with the two anchors expected by the pinned WASM patch.
+			payload = []byte("var wasmExports;createWasm();run();self.spellchecker=null;function Spellchecker(){Module.onRuntimeInitialized=function(){self.onEngineInit()}}")
+		}
+		if err := os.WriteFile(filepath.Join(spellDir, name), payload, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}

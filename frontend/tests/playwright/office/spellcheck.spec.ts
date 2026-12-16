@@ -82,7 +82,7 @@ async function enableSpellcheckProbe(frame: FrameLocator, report: (name: string,
   });
   const initial = await workerMode();
   await report("spellcheck worker before probe", initial);
-  expect(initial).toMatchObject({ shared: false, transport: "Worker" });
+  expect(initial.wasm, "the Word editor must start the WASM spellcheck worker").toBe(true);
 
   // Consume the probe response at the transport; only document hits reach the editor.
   try {
@@ -94,7 +94,9 @@ async function enableSpellcheckProbe(frame: FrameLocator, report: (name: string,
     await report("spellcheck worker after failed probe", await workerMode());
     throw error;
   }
-  await report("spellcheck dictionary reply", { acceptedControl: true, rejectedMisspelling: true });
+  const readyMode = await workerMode();
+  await report("spellcheck dictionary reply", { ...readyMode, acceptedControl: true, rejectedMisspelling: true });
+  expect(readyMode.wasm, "dictionary reply must come from the WASM engine, not its legacy fallback").toBe(true);
 
   await frame.locator("body").evaluate(() => {
     const w = window as {

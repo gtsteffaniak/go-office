@@ -236,7 +236,7 @@ func TestPatchSDKJSRejectsMissingTokenAnchor(t *testing.T) {
 	// All other required patches present, but the token anchor removed.
 	var b bytes.Buffer
 	for _, p := range []struct{ bug []byte }{
-		{wordSpellWorkerShared}, {wordInitEditorBug}, {wordBeforeOpenBug}, {wordOpenFromBinBug}, {wordOpenFromZipBug},
+		{wordSpellWorkerShared}, {wordSpellRestartBug}, {wordInitEditorBug}, {wordBeforeOpenBug}, {wordOpenFromBinBug}, {wordOpenFromZipBug},
 	} {
 		b.Write(p.bug)
 		b.WriteByte(',')
@@ -255,7 +255,7 @@ func requiredAnchorsFor(editor string) [][]byte {
 	case "cell":
 		return [][]byte{cellOpenFromBinNoInitBug}
 	case "word":
-		return [][]byte{wordSpellWorkerShared, wordInitEditorBug, wordBeforeOpenBug, wordOpenFromBinBug, wordOpenFromZipBug}
+		return [][]byte{wordSpellWorkerShared, wordSpellRestartBug, wordInitEditorBug, wordBeforeOpenBug, wordOpenFromBinBug, wordOpenFromZipBug}
 	case "slide":
 		return [][]byte{slideInitEditorBug, slideOpenFromBinBug}
 	default:
@@ -327,7 +327,7 @@ func TestWordSpellWorkerPatch(t *testing.T) {
 		{"pinned constructor", wordSpellWorkerShared, false},
 		{"already dedicated", wordSpellWorkerDedicated, false},
 		{"unknown constructor", []byte("new CSpellchecker({})"), true},
-		{"ambiguous constructor", bytes.Repeat(wordSpellWorkerShared, 2), true},
+		{"ambiguous constructor", bytes.Repeat(wordSpellWorkerDedicated, 2), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "sdk-all-min.js")
@@ -335,7 +335,7 @@ func TestWordSpellWorkerPatch(t *testing.T) {
 				t.Fatal(err)
 			}
 			for i := 0; i < 2; i++ {
-				if err := patchSDKJSBundle(path, wordSpellWorkerShared, wordSpellWorkerDedicated, false); (err != nil) != tc.wantErr {
+				if err := patchSDKJSBundle(path, wordSpellWorkerDedicated, wordSpellWorkerShared, false); (err != nil) != tc.wantErr {
 					t.Fatalf("patch pass %d: got %v; want error=%t", i, err, tc.wantErr)
 				}
 			}
@@ -343,7 +343,7 @@ func TestWordSpellWorkerPatch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := wordSpellWorkerDedicated
+			want := wordSpellWorkerShared
 			if tc.wantErr {
 				want = tc.input
 			}
@@ -351,5 +351,41 @@ func TestWordSpellWorkerPatch(t *testing.T) {
 				t.Fatalf("unexpected output: %s", got)
 			}
 		})
+	}
+}
+
+func TestSpellRuntimeRegistersHookBeforeStartup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "spell.js")
+	middle := []byte("self.onEngineInit=function(){self.engineInit=true};")
+	write := func(parts ...[]byte) {
+		t.Helper()
+		if err := os.WriteFile(path, bytes.Join(parts, nil), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(spellRuntimeStart, middle, spellRuntimeHook)
+	for i := 0; i < 2; i++ {
+		if err := patchSpellRuntime(path); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := bytes.Join([][]byte{spellRuntimeDeferred, middle, spellRuntimeHookAndStart}, nil)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("unexpected startup order %s", got)
+		}
+	}
+	write(spellRuntimeStart, middle)
+	if err := patchSpellRuntime(path); err == nil {
+		t.Fatal("accepted a worker with no hook")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, bytes.Join([][]byte{spellRuntimeStart, middle}, nil)) {
+		t.Fatal("partially patched unknown worker")
 	}
 }

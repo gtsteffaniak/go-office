@@ -49,25 +49,35 @@ func joinPackets(packets []string) string {
 	return strings.Join(packets, "\x1e")
 }
 
-// Coauthoring close codes (ONLYOFFICE c_oCloseCode). Sent to sdkjs as a `close` message so
-// the editor reports a session error instead of waiting for a document that will never open.
+// Coauthoring disconnect codes shared with the pinned ONLYOFFICE SDK.
 const (
+	closeCodeAccessDeny = 4004
 	closeCodeJWTMissing = 4005
 	closeCodeJWTError   = 4006
 )
 
-// closePacket builds a `close` message. sdkjs maps the code onto an editor error
-// (c_oCloseCode.jwtError -> Asc.c_oAscError.ID.VKeyEncrypt), so the user sees a refusal
-// rather than a silent hang.
-func closePacket(code int) string {
+// The SDK's _onDrop reads top-level code/description and closes its authoring
+// transport. A message of type "close" is client-to-server, not a refusal.
+func closeWithReason(code int, reason string) string {
 	pkt, err := socketMessage(map[string]any{
-		"type": "close",
-		"data": map[string]any{"code": code},
+		"type": "drop", "code": code, "description": reason,
 	})
 	if err != nil {
 		return ""
 	}
 	return pkt
+}
+
+// connectErrorPacket is Engine.IO message (4) + Socket.IO CONNECT_ERROR (4).
+// The pinned SDK's connect_error handler reads err.data.code/description.
+func connectErrorPacket(code int, reason string) string {
+	raw, err := json.Marshal(map[string]any{
+		"message": reason, "data": map[string]any{"code": code, "description": reason},
+	})
+	if err != nil {
+		return ""
+	}
+	return "44" + string(raw)
 }
 
 func parsePostPackets(body string) []string {

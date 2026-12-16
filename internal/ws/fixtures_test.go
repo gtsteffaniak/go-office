@@ -38,20 +38,24 @@ func TestCoauthoringGoldenFixtures(t *testing.T) {
 				Saver:    nopSaver{},
 			})
 			h.PollHold = 0
+			sid := handshakeSID(t, h, "key")
+			if strings.Contains(tc.Name, "lock") || strings.Contains(tc.Name, "save") {
+				authWriter(t, h, "key", sid, "fixture-writer", "edit", "")
+			}
 
 			if strings.HasPrefix(tc.Post, "42") {
-				post := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(tc.Post))
+				post := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(tc.Post))
 				h.ServePath(httptest.NewRecorder(), post, "/doc/key/c")
 			} else {
-				post := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(tc.Post))
+				post := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(tc.Post))
 				h.ServePath(httptest.NewRecorder(), post, "/doc/key/c")
 			}
 
-			get := httptest.NewRequest(http.MethodGet, "/?EIO=4&transport=polling&sid=go-office&t=1", nil)
+			get := httptest.NewRequest(http.MethodGet, "/?EIO=4&transport=polling&sid="+sid+"&t=1", nil)
 			rec := httptest.NewRecorder()
 			h.ServePath(rec, get, "/doc/key/c")
 			body := rec.Body.String()
-			if tc.Name == "handshake" && !strings.Contains(body, `40{"sid":"go-office"}`) {
+			if tc.Name == "handshake" && !strings.Contains(body, `40{"sid":"`+sid+`"}`) {
 				t.Fatalf("missing namespace ack in %q", body)
 			}
 			for _, typ := range tc.ExpectTypes {

@@ -159,7 +159,7 @@ func TestOpenerOpenBlocksUntilPendingChangesFlushed(t *testing.T) {
 
 	block := make(chan struct{})
 	started := make(chan struct{}, 1)
-	saver := &blockingFlushSaver{block: block, started: started}
+	saver := &blockingFlushSaver{block: block, started: started, cacheDir: outDir}
 	opener := &Opener{CacheDir: cacheDir, Saver: saver, Logger: slog.Default()}
 
 	fileSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -203,9 +203,10 @@ func TestOpenerOpenBlocksUntilPendingChangesFlushed(t *testing.T) {
 }
 
 type blockingFlushSaver struct {
-	block   chan struct{}
-	started chan struct{}
-	calls   atomic.Int32
+	cacheDir string
+	block    chan struct{}
+	started  chan struct{}
+	calls    atomic.Int32
 }
 
 func (s *blockingFlushSaver) FlushDocument(context.Context, string, string, bool) error {
@@ -219,7 +220,7 @@ func (s *blockingFlushSaver) FlushDocument(context.Context, string, string, bool
 	if s.block != nil {
 		<-s.block
 	}
-	return nil
+	return os.Remove(filepath.Join(s.cacheDir, "changes", "changes0.json"))
 }
 
 func TestOpenerFlushPendingBeforeOpen(t *testing.T) {

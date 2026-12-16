@@ -2,11 +2,11 @@ package ws
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -19,18 +19,22 @@ type DocumentOpener interface {
 
 // Handler serves ONLYOFFICE coauthoring endpoints at /doc/{key}/c/.
 type Handler struct {
-	Version      string
-	Build        BuildInfo
-	BasePath     string
-	Logger       *slog.Logger
-	Debug        bool
-	PollHold     time.Duration
-	PublicOrigin string
-	JWTSecret    []byte
-	Opener       *Opener
-	openHook     DocumentOpener
-	Scheduler    *saveScheduler
-	saver        DocumentSaver
+	Version           string
+	Build             BuildInfo
+	BasePath          string
+	Logger            *slog.Logger
+	Debug             bool
+	PollHold          time.Duration
+	PublicOrigin      string
+	JWTSecret         []byte
+	Opener            *Opener
+	openHook          DocumentOpener
+	Scheduler         *saveScheduler
+	saver             DocumentSaver
+	cacheDir          string
+	writersMu         sync.Mutex
+	writers           map[string]*writerLease
+	writerIdleTimeout time.Duration
 }
 
 // HandlerOptions configures a coauthoring handler.
@@ -48,6 +52,7 @@ type HandlerOptions struct {
 	Saver                  DocumentSaver
 	SaveDelay              *time.Duration
 	ForceSaveFallbackDelay *time.Duration
+	WriterIdleTimeout      time.Duration
 }
 
 func New(version string, logger *slog.Logger) *Handler {
@@ -55,10 +60,11 @@ func New(version string, logger *slog.Logger) *Handler {
 		logger = slog.Default()
 	}
 	return &Handler{
-		Version:  version,
-		Build:    ParseBuild(version),
-		Logger:   logger,
-		PollHold: defaultPollHold,
+		Version:           version,
+		Build:             ParseBuild(version),
+		Logger:            logger,
+		PollHold:          defaultPollHold,
+		writerIdleTimeout: defaultWriterIdleTimeout,
 	}
 }
 
@@ -75,8 +81,13 @@ func NewWithOptions(opts HandlerOptions) *Handler {
 	h.Opener = opts.Opener
 	h.openHook = opts.OpenHook
 	h.saver = opts.Saver
+	h.cacheDir = opts.CacheDir
+	if opts.WriterIdleTimeout > 0 {
+		h.writerIdleTimeout = opts.WriterIdleTimeout
+	}
 	if opts.Saver != nil && opts.CacheDir != "" {
 		h.Scheduler = newSaveScheduler(opts.CacheDir, opts.Saver, opts.Logger, opts.SaveDelay, opts.ForceSaveFallbackDelay)
+		h.Scheduler.handler = h
 	}
 	return h
 }
@@ -100,6 +111,23 @@ func (h *Handler) registerDocumentSession(docKey string, req authRequest) {
 		userID = "user"
 	}
 	reg.RegisterDocumentSession(docKey, req.IntegratorCallbackURL(), fileType, documentURL, userID)
+}
+
+// documentSourceResolver is implemented by hosts that register an authoritative
+// revision before the editor connects. A client cannot substitute a different
+// document as the starting editor bytes for that registered storage mapping.
+type documentSourceResolver interface {
+	RegisteredDocumentSource(docKey string) (url, fileType string, found bool)
+}
+
+func (h *Handler) matchesRegisteredSource(docKey string, req authRequest) bool {
+	resolver, ok := h.saver.(documentSourceResolver)
+	if !ok || req.Open == nil {
+		return true
+	}
+	src, ext, found := resolver.RegisteredDocumentSource(docKey)
+	return !found || ((src == "" || src == req.Open.URL) &&
+		(ext == "" || req.Open.Format == "" || strings.EqualFold(strings.TrimPrefix(ext, "."), strings.TrimPrefix(req.Open.Format, "."))))
 }
 
 func (h *Handler) documentOpener() DocumentOpener {
@@ -142,7 +170,6 @@ func (h *Handler) ServePath(w http.ResponseWriter, r *http.Request, path string)
 			"path", path,
 			"key", key,
 			"transport", r.URL.Query().Get("transport"),
-			"query", r.URL.RawQuery,
 		)
 	}
 
@@ -166,74 +193,85 @@ func (h *Handler) pollHoldDuration() time.Duration {
 func (h *Handler) servePolling(w http.ResponseWriter, r *http.Request, docKey string) {
 	w.Header().Set("Content-Type", "text/plain; charset=UTF-8")
 	sid := strings.TrimSpace(r.URL.Query().Get("sid"))
+	if r.Method == http.MethodGet && sid == "" {
+		sess := h.issueSession(docKey)
+		_, _ = w.Write([]byte(`0{"sid":"` + sess.eioSID + `","upgrades":[],"pingInterval":25000,"pingTimeout":20000}`))
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	sess := h.lookupSession(sid, docKey)
+	if sess == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"code":1,"message":"Session ID unknown"}`))
+		return
+	}
+	lease := h.leaseFor(docKey)
 
 	if r.Method == http.MethodPost {
-		if sid == "" {
-			sid = newSessionID()
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<20))
+		if err != nil {
+			http.Error(w, "invalid polling payload", http.StatusBadRequest)
+			return
 		}
-		body, _ := io.ReadAll(io.LimitReader(r.Body, 16<<20))
 		if h.Debug {
-			h.Logger.Debug("coauthoring message", "key", docKey, "sid", sid, "body", summarizeCoauthoringBody(string(body)))
+			h.Logger.Debug("coauthoring message", "key", docKey, "types", packetTypes(parsePostPackets(string(body))))
 		}
-		sess := getSession(sid, docKey, h.Build, h.BasePath)
+		lease.mu.Lock()
+		defer lease.mu.Unlock()
+		h.touchWriter(lease, sess, time.Now())
 		for _, packet := range parsePostPackets(string(body)) {
 			switch {
-			case strings.HasPrefix(packet, "40"):
-				authData := connectAuthData(packet)
-				req, hasAuth := parseAuthPacket(packet)
-				if hasAuth {
-					if err := verifyAuthJWT(h.JWTSecret, req.Token, docKey); err != nil {
-						if h.Logger != nil {
-							h.Logger.Warn("coauthoring auth jwt rejected", "key", docKey, "err", err)
+			case packet == "1" || packet == "41":
+				h.disconnectEditor(lease, sess)
+				_, _ = w.Write([]byte("ok"))
+				return
+			case strings.HasPrefix(packet, "40"), strings.HasPrefix(packet, "42"):
+				if rawAuth, ok := parseAuthPacket(packet); ok {
+					isConnect := strings.HasPrefix(packet, "40")
+					req, err := authorizeEditorAuth(h.JWTSecret, rawAuth, docKey)
+					if err != nil {
+						if lease.owner == sess {
+							h.detachWriter(lease)
 						}
-						// Reject the connection rather than completing the handshake.
-						// Previously this called onConnect and continued, which opened the
-						// document WITHOUT JWT verification while still logging a warning:
-						// the check looked enforced but was not. `close` with the
-						// jwtError code (4006) tells sdkjs the session was refused.
-						sess.enqueue(closePacket(closeCodeJWTError))
-						continue
+						h.Logger.Warn("coauthoring auth rejected", "key", docKey, "err", err)
+						sess.rejectAuth(isConnect, closeCodeJWTError, "Editor authorization failed.")
+						_, _ = w.Write([]byte("ok"))
+						return
 					}
-				}
-				var deferAuth bool
-				if hasAuth {
-					deferAuth = sess.needsDocumentOpen(req)
-				}
-				sess.onConnect(authData, deferAuth)
-				if hasAuth {
-					h.registerDocumentSession(docKey, req)
-					if sess.needsDocumentOpen(req) {
-						sess.startOpen(h.documentOpener(), req, CoauthoringOrigin(h.PublicOrigin, r))
-					} else if sess.shouldLogReconnect(req) {
-						if h.Logger != nil {
-							h.Logger.WithGroup("coauthoring").Info("reconnect",
-								"key", docKey,
-								"keptOpen", true,
-							)
+					origin := CoauthoringOrigin(h.PublicOrigin, r)
+					if reason := h.admitEditor(lease, sess, &req, origin); reason != "" {
+						if lease.owner == sess {
+							h.detachWriter(lease)
 						}
+						h.Logger.Info("coauthoring admission refused", "key", docKey, "reason", reason)
+						sess.rejectAuth(isConnect, closeCodeAccessDeny, reason)
+						_, _ = w.Write([]byte("ok"))
+						return
 					}
-				}
-			case strings.HasPrefix(packet, "42"):
-				if req, ok := parseAuthPacket(packet); ok {
-					if err := verifyAuthJWT(h.JWTSecret, req.Token, docKey); err != nil {
-						if h.Logger != nil {
-							h.Logger.Warn("coauthoring auth jwt rejected", "key", docKey, "err", err)
-						}
-						// Same reasoning as the 40 case: refuse the session instead of
-						// continuing to serve an unverified document.
-						sess.enqueue(closePacket(closeCodeJWTError))
-						continue
-					}
-					h.registerDocumentSession(docKey, req)
-					if sess.needsDocumentOpen(req) {
-						sess.startOpen(h.documentOpener(), req, CoauthoringOrigin(h.PublicOrigin, r))
-					} else {
+					open := sess.needsDocumentOpen(req)
+					if isConnect {
+						sess.onConnectVerified(&req, open)
+					} else if !open {
 						sess.onAuth(req)
+					}
+					if open {
+						sess.startOpen(h.documentOpener(), req, origin)
 					}
 					continue
 				}
-				if msg, ok := parseSocketMessage(packet); ok {
-					h.handleSaveMessage(sess, msg, docKey, r)
+				if strings.HasPrefix(packet, "40") {
+					sess.onConnectVerified(nil, false)
+				} else if msg, ok := parseSocketMessage(packet); ok {
+					if messageType(msg) == "close" {
+						h.disconnectEditor(lease, sess)
+						_, _ = w.Write([]byte("ok"))
+						return
+					}
+					h.dispatchEditorMessage(lease, sess, msg, r)
 				}
 			}
 		}
@@ -241,30 +279,16 @@ func (h *Handler) servePolling(w http.ResponseWriter, r *http.Request, docKey st
 		return
 	}
 
-	if sid == "" {
-		sid = newSessionID()
-		_, _ = w.Write([]byte(`0{"sid":"` + sid + `","upgrades":[],"pingInterval":25000,"pingTimeout":20000}`))
-		return
-	}
-
-	sess := getSession(sid, docKey, h.Build, h.BasePath)
+	lease.mu.Lock()
+	h.touchWriter(lease, sess, time.Now())
+	lease.mu.Unlock()
 	if packets := sess.waitForPackets(r.Context(), h.pollHoldDuration()); len(packets) > 0 {
 		if h.Debug && h.Logger != nil {
-			h.Logger.Debug("coauthoring send", "key", docKey, "sid", sid, "types", packetTypes(packets), "detail", summarizeOutboundPackets(packets))
+			h.Logger.Debug("coauthoring send", "key", docKey, "types", packetTypes(packets), "detail", summarizeOutboundPackets(packets))
 		}
 		_, _ = w.Write([]byte(joinPackets(packets)))
 		return
 	}
 
 	_, _ = w.Write([]byte("6"))
-}
-
-func summarizeCoauthoringBody(body string) string {
-	if strings.Contains(body, `"saveChanges"`) {
-		return fmt.Sprintf("<saveChanges %d bytes omitted>", len(body))
-	}
-	if len(body) > 400 {
-		return body[:400] + "...(truncated)"
-	}
-	return body
 }

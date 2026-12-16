@@ -16,6 +16,7 @@ type session struct {
 	eioSID   string
 	build    BuildInfo
 	basePath string
+	handler  *Handler // immutable for an issued polling transport
 
 	mu sync.Mutex
 
@@ -30,6 +31,11 @@ type session struct {
 	documentOpened bool
 	openGen        uint64
 	openCancel     context.CancelFunc
+	openActive     int
+	writer         bool
+	viewer         bool
+	closed         bool
+	fenced         bool
 
 	sessionID string
 	indexUser int
@@ -116,6 +122,117 @@ func SetActiveDocumentSessionForTest(docKey string) {
 	s.mu.Unlock()
 }
 
+func (h *Handler) issueSession(docKey string) *session {
+	s := &session{
+		docKey: docKey, eioSID: newSessionID(), build: h.Build, basePath: h.BasePath,
+		handler: h, indexUser: 1, configEpochAtCreate: documentConfigEpoch(docKey),
+	}
+	coauthoringSessions.mu.Lock()
+	coauthoringSessions.sessions[sessionKey(s.eioSID, docKey)] = s
+	coauthoringSessions.mu.Unlock()
+	return s
+}
+
+func (h *Handler) lookupSession(sid, docKey string) *session {
+	coauthoringSessions.mu.RLock()
+	s := coauthoringSessions.sessions[sessionKey(sid, docKey)]
+	coauthoringSessions.mu.RUnlock()
+	if s == nil || !s.belongsTo(h) {
+		return nil
+	}
+	return s
+}
+
+func (s *session) belongsTo(h *Handler) bool { return s.handler == h }
+
+func (s *session) acceptsWriterResults(h *Handler) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.handler == h && s.writer && !s.fenced
+}
+
+func (s *session) setWriter(allowed bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.writer = allowed
+	if allowed {
+		s.closed = false
+	}
+}
+
+func (s *session) setViewer() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.viewer, s.closed = true, false
+}
+
+func (s *session) wasViewer() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.viewer
+}
+
+func (s *session) noteDisconnect() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+}
+
+func (s *session) fence() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fenced, s.writer = true, false
+	s.outbox = nil // do not deliver queued authoring acknowledgements to this editor
+	s.signalWaitersLocked()
+}
+
+func (s *session) isFenced() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fenced
+}
+
+func (s *session) openInProgress() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.openStarted || s.openActive > 0
+}
+
+func (s *session) ensureEditorSessionID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sessionID == "" {
+		s.sessionID = newSessionID()
+	}
+	return s.sessionID
+}
+
+func (s *session) resumeEditor(old *session, resumeID string) {
+	old.mu.Lock()
+	opened, userID, index := old.documentOpened, old.userID, old.indexUser
+	old.mu.Unlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.documentOpened, s.userID, s.indexUser = opened, userID, index
+	s.sessionID = resumeID
+}
+
+func (h *Handler) clearOwnedSessions() {
+	coauthoringSessions.mu.Lock()
+	var owned []*session
+	for k, sess := range coauthoringSessions.sessions {
+		if sess.belongsTo(h) {
+			delete(coauthoringSessions.sessions, k)
+			owned = append(owned, sess)
+		}
+	}
+	coauthoringSessions.mu.Unlock()
+	for _, sess := range owned {
+		sess.cancelOpen()
+	}
+}
+
 // ResetSessionsForTest clears in-memory coauthoring sessions (tests only).
 func ResetSessionsForTest() {
 	resetDocumentConfigEpochs()
@@ -174,7 +291,7 @@ func HasActiveDocumentSession(docKey string) bool {
 	found := false
 	forEachSession(docKey, func(s *session) {
 		s.mu.Lock()
-		if s.documentOpened || s.openStarted {
+		if s.openActive > 0 || s.openStarted || (!s.closed && !s.fenced && (s.writer || s.documentOpened)) {
 			found = true
 		}
 		s.mu.Unlock()
@@ -278,22 +395,37 @@ func (s *session) syncConfigEpochLocked() {
 	}
 }
 
-func (s *session) shouldLogReconnect(req authRequest) bool {
+// A Socket.IO namespace is not connected until its initial 40 is accepted.
+// Use CONNECT_ERROR at that point: the SDK does not deliver ordinary drop
+// messages to the application before namespace connection succeeds.
+func (s *session) rejectAuth(isConnect bool, code int, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.documentOpened && s.isReconnectAuth(req)
+	packet := closeWithReason(code, reason)
+	if isConnect && !s.namespaceAck {
+		packet = connectErrorPacket(code, reason)
+	}
+	s.outbox = append(s.outbox, packet)
+	s.signalWaitersLocked()
 }
 
 func (s *session) onConnect(authData []byte, deferAuth bool) {
+	req, ok := parseAuthPayload(authData)
+	if ok {
+		s.onConnectVerified(&req, deferAuth)
+	} else {
+		s.onConnectVerified(nil, deferAuth)
+	}
+}
+
+func (s *session) onConnectVerified(req *authRequest, deferAuth bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.syncConfigEpochLocked()
 
-	reconnect := false
-	if len(authData) > 0 {
-		if req, ok := parseAuthPayload(authData); ok {
-			reconnect = s.isReconnectAuth(req)
-		}
+	reconnect := req == nil && (s.documentOpened || s.openStarted)
+	if req != nil {
+		reconnect = s.isReconnectAuth(*req) || s.openStarted
 	}
 
 	// Engine.IO packet 40 is a new transport session. When the client reconnects
@@ -321,11 +453,10 @@ func (s *session) onConnect(authData []byte, deferAuth bool) {
 	s.namespaceAck = true
 	s.outbox = append(s.outbox, serverInfoPacket(s.build))
 	s.infoSent = true
-	if len(authData) > 0 && !deferAuth {
-		if req, ok := parseAuthPayload(authData); ok {
-			s.queueAuthLocked(req)
-		}
+	if req != nil && !deferAuth {
+		s.queueAuthLocked(*req)
 	}
+
 	s.signalWaitersLocked()
 }
 
@@ -371,6 +502,7 @@ func (s *session) startOpen(opener DocumentOpener, req authRequest, origin strin
 		return
 	}
 	s.openStarted = true
+	s.openActive++
 	s.openGen++
 	gen := s.openGen
 	if s.openCancel != nil {
@@ -387,13 +519,18 @@ func (s *session) startOpen(opener DocumentOpener, req authRequest, origin strin
 		defer docOpenInflight.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		s.mu.Lock()
-		if s.openGen == gen {
-			s.openCancel = cancel
+		if s.openGen != gen || !s.openStarted || s.fenced {
+			s.openActive--
+			s.mu.Unlock()
+			cancel()
+			return
 		}
+		s.openCancel = cancel
 		s.mu.Unlock()
 		defer func() {
 			cancel()
 			s.mu.Lock()
+			s.openActive--
 			if s.openGen == gen {
 				s.openCancel = nil
 				s.openStarted = false

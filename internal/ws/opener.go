@@ -60,20 +60,16 @@ func (o *Opener) Open(ctx context.Context, origin, basePath, docKey string, cmd 
 	}
 
 	outDir := filepath.Join(o.CacheDir, docKey)
-	pending := hasPendingChanges(outDir)
-
-	// Orphaned change blobs from a prior session must be applied before serving
-	// Editor.bin; never flush in the background while opening or the client can load
-	// a stale bin and race the in-flight x2t conversion.
-	if pending {
-		if err := o.flushPending(ctx, docKey, origin); err != nil && o.Logger != nil {
+	// Do not serve a stale Editor.bin or erase recovery data when a prior
+	// writer's edits could not be read or committed.
+	if err := o.flushPending(ctx, docKey, origin); err != nil {
+		if o.Logger != nil {
 			o.Logger.Error("flush pending changes before open", "key", docKey, "err", err)
 		}
+		return o.errorPackets(cmd.Command, err)
 	}
-
-	// Drop stale coauthoring blobs from a prior session unless edits are still pending.
-	if !hasPendingChanges(outDir) {
-		clearChanges(outDir)
+	if pending, err := maxChangeIndex(outDir); err != nil || pending != 0 {
+		return o.errorPackets(cmd.Command, fmt.Errorf("pending document edits require recovery"))
 	}
 
 	if cmd.URL != "" && (convert.EditorBinCached(outDir) || convert.BrowserOriginCached(outDir, ext)) {
@@ -204,11 +200,19 @@ func (o *Opener) openBrowserDocument(cmd openCmd, origin, basePath, docKey, ext,
 }
 
 func (o *Opener) flushPending(ctx context.Context, docKey, origin string) error {
-	if o == nil || o.Saver == nil || o.CacheDir == "" || docKey == "" {
+	if o == nil || o.CacheDir == "" || docKey == "" {
 		return nil
 	}
-	if !hasPendingChanges(filepath.Join(o.CacheDir, docKey)) {
+	cacheDir := filepath.Join(o.CacheDir, docKey)
+	count, err := maxChangeIndex(cacheDir)
+	if err != nil {
+		return fmt.Errorf("cannot read pending document edits: %w", err)
+	}
+	if count == 0 {
 		return nil
+	}
+	if o.Saver == nil {
+		return fmt.Errorf("pending document edits require recovery")
 	}
 	flushCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()

@@ -47,12 +47,12 @@ func readBlobs(path string) ([]string, error) {
 		}
 		return nil, err
 	}
-	if len(data) == 0 {
-		return nil, nil
-	}
 	var blobs []string
 	if err := json.Unmarshal(data, &blobs); err != nil {
 		return nil, err
+	}
+	if blobs == nil {
+		return nil, fmt.Errorf("changes: journal must be a JSON array")
 	}
 	return blobs, nil
 }

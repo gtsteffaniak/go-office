@@ -17,10 +17,11 @@ func TestIsSaveLockBlocksWhileFlushRunning(t *testing.T) {
 	saver := &recordingSaver{block: block, started: started}
 	delay := time.Hour
 	h := saveTestHandlerWithSaver(t, saver, delay)
+	sid := primeWriter(t, h, "key", "test-writer")
 
 	go func() {
 		body := `42["message",{"type":"saveChanges","changes":["c1"],"reSave":true,"deleteIndex":-1}]`
-		req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(body))
+		req := httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(body))
 		h.ServePath(httptest.NewRecorder(), req, "/doc/key/c")
 	}()
 
@@ -30,10 +31,10 @@ func TestIsSaveLockBlocksWhileFlushRunning(t *testing.T) {
 		t.Fatal("flush did not start")
 	}
 
-	h.ServePath(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office",
+	h.ServePath(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid,
 		strings.NewReader(`42["message",{"type":"isSaveLock"}]`)), "/doc/key/c")
 	rec := httptest.NewRecorder()
-	h.ServePath(rec, httptest.NewRequest(http.MethodGet, "/?EIO=4&transport=polling&sid=go-office&t=lock", nil), "/doc/key/c")
+	h.ServePath(rec, httptest.NewRequest(http.MethodGet, "/?EIO=4&transport=polling&sid="+sid+"&t=lock", nil), "/doc/key/c")
 	out := rec.Body.String()
 	if !strings.Contains(out, `"saveLock":true`) {
 		t.Fatalf("expected saveLock while flush running, got %q", out)
@@ -42,10 +43,10 @@ func TestIsSaveLockBlocksWhileFlushRunning(t *testing.T) {
 	close(block)
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
-		h.ServePath(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office",
+		h.ServePath(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid,
 			strings.NewReader(`42["message",{"type":"isSaveLock"}]`)), "/doc/key/c")
 		rec = httptest.NewRecorder()
-		h.ServePath(rec, httptest.NewRequest(http.MethodGet, "/?EIO=4&transport=polling&sid=go-office&t=unlock", nil), "/doc/key/c")
+		h.ServePath(rec, httptest.NewRequest(http.MethodGet, "/?EIO=4&transport=polling&sid="+sid+"&t=unlock", nil), "/doc/key/c")
 		if strings.Contains(rec.Body.String(), `"saveLock":false`) {
 			return
 		}

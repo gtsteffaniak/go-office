@@ -36,9 +36,10 @@ func TestSaveOutcomeBroadcastOnSuccess(t *testing.T) {
 	saver := &detailedSaver{detail: ws.FlushDetail{RolledBack: true, Bridge: "xlsx", Bytes: 4242}}
 	delay := 10 * time.Millisecond
 	h := saveTestHandlerWithSaver(t, saver, delay)
+	sid := primeWriter(t, h, "key", "test-writer")
 
 	body := `42["message",{"type":"saveChanges","changes":["c1"],"reIndex":1,"deleteIndex":-1,"reSave":true}]`
-	h.ServePath(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(body)), "/doc/key/c")
+	h.ServePath(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(body)), "/doc/key/c")
 
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
@@ -67,7 +68,7 @@ func TestSaveOutcomeBroadcastOnSuccess(t *testing.T) {
 
 	// The event must also appear on the coauthoring transport for the editor client.
 	rec := httptest.NewRecorder()
-	h.ServePath(rec, httptest.NewRequest(http.MethodGet, "/?EIO=4&transport=polling&sid=go-office&t=sr", nil), "/doc/key/c")
+	h.ServePath(rec, httptest.NewRequest(http.MethodGet, "/?EIO=4&transport=polling&sid="+sid+"&t=sr", nil), "/doc/key/c")
 	if out := rec.Body.String(); !strings.Contains(out, `"type":"saveResult"`) {
 		t.Fatalf("expected a saveResult packet on the coauthoring transport, got %q", out)
 	}
@@ -83,9 +84,10 @@ func TestSaveOutcomeBroadcastOnFailure(t *testing.T) {
 	saver := &recordingSaver{err: errFlush}
 	delay := 10 * time.Millisecond
 	h := saveTestHandlerWithSaver(t, saver, delay)
+	sid := primeWriter(t, h, "key", "test-writer")
 
 	body := `42["message",{"type":"saveChanges","changes":["c1"],"deleteIndex":-1,"reSave":true}]`
-	h.ServePath(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(body)), "/doc/key/c")
+	h.ServePath(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(body)), "/doc/key/c")
 
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
@@ -114,10 +116,11 @@ func TestSaveOutcomeSequenceIncreases(t *testing.T) {
 	saver := &detailedSaver{}
 	delay := 5 * time.Millisecond
 	h := saveTestHandlerWithSaver(t, saver, delay)
+	sid := primeWriter(t, h, "key", "test-writer")
 
 	body := `42["message",{"type":"saveChanges","changes":["c1"],"deleteIndex":-1,"reSave":true}]`
 	for i := 0; i < 3; i++ {
-		h.ServePath(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid=go-office", strings.NewReader(body)), "/doc/key/c")
+		h.ServePath(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/?EIO=4&transport=polling&sid="+sid, strings.NewReader(body)), "/doc/key/c")
 		time.Sleep(30 * time.Millisecond)
 	}
 

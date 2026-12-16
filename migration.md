@@ -130,7 +130,7 @@ These are **not** read by current builds.
 - Static assets, fonts, `api.js`
 - Coauthoring polling transport (license + auth + `documentOpen`)
 - JWT signing of editor config when `OFFICE_JWT_SECRET` or `JWT_SECRET` is set
-- `POST /session/reset?key=` and automatic session clear in `BuildEditorConfig` (fixes editor page reload)
+- Editor config no longer resets coauthoring; legacy `POST /session/reset?key=` is an acknowledged no-op
 - Demo warm (`GET /demo/warm`) for faster sample opens
 - Demo UI and bundled sample files (unless disabled)
 
@@ -163,7 +163,7 @@ FileBrowser today expects an external `onlyOfficeUrl` and signs config with `int
 
 - Set `onlyOfficeUrl` to this server’s public URL (e.g. `http://files.example.com:9052/`).
 - Use the **same** secret as `OFFICE_JWT_SECRET` (or `JWT_SECRET`).
-- On each editor config request, FileBrowser should call `POST {go-office}/session/reset?key={documentKey}` (or use go-office `BuildEditorConfig`, which clears the session automatically).
+- Do not reset coauthoring on an editor config request. Use a stable key and storage mapping for each document revision; one writer may edit that key at a time.
 - **Office grid previews:** `POST {onlyOfficeUrl}/converter` with `outputtype: "jpg"` (sync thumbnail conversion).
 - Run `office-server` as a sidecar or standalone container.
 
@@ -188,7 +188,7 @@ Use `office.DiscoverAssets` when assets are pre-installed and you must not downl
 
 | Symptom | Likely cause |
 | ------- | ------------ |
-| Page reload spins forever | Stale coauthoring session — call `POST /session/reset?key=` when minting config, or use `BuildEditorConfig`. |
+| Page reload spins forever | If the prior editor still owns the revision, close it and retry after pending saves settle. The reset endpoint cannot force ownership to change. |
 | Editor loads but document never opens | x2t/conversion error — check server logs (`OFFICE_DEBUG_LOGGING=1` or `-debug`). go-office must **reach** the `document.url` from inside its container (not just the browser). |
 | `document open failed` / download errors | FileBrowser `document.url` uses an internal hostname (e.g. `http://beta-large/...`) that the go-office container cannot resolve. Put both on the same Docker network or use a URL reachable from go-office. |
 | Wrong `cache/files` URLs / mixed content | Set `OFFICE_PUBLIC_ORIGIN=https://your-public-host` (or ensure reverse proxy sends `X-Forwarded-Proto` / `X-Forwarded-Host`). |

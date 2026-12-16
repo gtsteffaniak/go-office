@@ -6,7 +6,7 @@ import (
 )
 
 // SaveOutcome describes the authoritative result of a document flush. It is broadcast to
-// every coauthoring session for the document key so clients (and the demo viewer) can
+// eligible coauthoring sessions for the document key so clients (and the demo viewer) can
 // report save status without polling storage.
 //
 // Why this exists: the sdkjs client clears its 60s save-retry timer on any unSaveLock
@@ -39,8 +39,8 @@ type SaveOutcome struct {
 }
 
 // broadcastSaveOutcome records the outcome for later queries and sends a save-result
-// event to all sessions of docKey.
-func broadcastSaveOutcome(key string, outcome SaveOutcome) {
+// event to eligible sessions of the document key.
+func broadcastSaveOutcome(h *Handler, key string, outcome SaveOutcome) {
 	if key == "" {
 		return
 	}
@@ -67,7 +67,9 @@ func broadcastSaveOutcome(key string, outcome SaveOutcome) {
 		return
 	}
 	forEachSession(key, func(s *session) {
-		s.enqueue(pkt)
+		if h == nil || s.acceptsWriterResults(h) {
+			s.enqueue(pkt)
+		}
 	})
 }
 

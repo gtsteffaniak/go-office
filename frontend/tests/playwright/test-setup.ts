@@ -1,6 +1,8 @@
 import { test as base, expect, type Page } from "@playwright/test";
+import { cleanupForkedSamples, forkSample } from "./fork-sample";
 
 type Fixtures = {
+  forkEditorSample: (source: string) => string;
   collectPageErrors: void;
   checkForErrors: (expectedConsoleErrors?: number, expectedApiErrors?: number) => void;
 };
@@ -119,6 +121,24 @@ export function setupErrorTracking(page: Page) {
 }
 
 export const test = base.extend<Fixtures>({
+  forkEditorSample: async ({ page }, use, info) => {
+    let used = false;
+    try {
+      await use((source) => {
+        used = true;
+        return forkSample(source, info);
+      });
+    } finally {
+      if (used) {
+        // Tear down the editor before removing only this test's writable copy.
+        try {
+          await page.close();
+        } finally {
+          cleanupForkedSamples(info);
+        }
+      }
+    }
+  },
   collectPageErrors: [
     async ({ page }, use, testInfo) => {
       const pageErrors: string[] = [];

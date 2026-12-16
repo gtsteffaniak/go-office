@@ -60,14 +60,14 @@ function manifestCases(): SampleManifestEntry[] {
 }
 
 for (const entry of manifestCases()) {
-  test(`content ${entry.path}`, async ({ page, request }) => {
+  test(`content ${entry.path}`, async ({ page, request, forkEditorSample }) => {
     if (!sampleExists(entry.path)) {
       throw new Error(
         `missing sample ${entry.path} — commit it under ${REPO_ROOT}/sample-files/`,
       );
     }
     const sample: SampleFile = {
-      path: entry.path,
+      path: forkEditorSample(entry.path),
       tier: entry.tier,
       editor: entry.editor,
     };

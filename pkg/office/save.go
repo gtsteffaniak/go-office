@@ -101,7 +101,11 @@ func (s *Server) persistDocument(ctx context.Context, docKey string, ackOnSucces
 	}
 
 	cacheDir := filepath.Join(s.cacheDir(), docKey)
-	if !hasPendingChanges(cacheDir) {
+	pendingCount, err := changes.Count(cacheDir)
+	if err != nil {
+		return PersistOutcome{}, fmt.Errorf("office: cannot read pending edits for %q: %w", docKey, err)
+	}
+	if pendingCount == 0 {
 		if s.opts.Logger != nil {
 			s.opts.Logger.Debug("persist skipped; no pending changes", "key", docKey)
 		}
@@ -268,10 +272,6 @@ func (s *Server) finalizePersistOutcome(docKey string, outcome PersistOutcome) e
 	case outcome.AckBlobs > 0:
 		if err := changes.Acknowledge(cacheDir, outcome.AckBlobs); err != nil {
 			return err
-		}
-	default:
-		if !hasPendingChanges(cacheDir) {
-			_ = changes.Clear(cacheDir)
 		}
 	}
 	changes.RemoveSnapshot(cacheDir)

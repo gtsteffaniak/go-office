@@ -1,15 +1,20 @@
 package office
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
+
+	"github.com/quantumx-apps/go-office/internal/changes"
+	"github.com/quantumx-apps/go-office/internal/ws"
 )
 
 const (
-	defaultCacheTTL       = 24 * time.Hour
-	defaultCacheJanitor   = 15 * time.Minute
+	defaultCacheTTL        = 24 * time.Hour
+	defaultCacheJanitor    = 15 * time.Minute
 	defaultCacheMaxEntries = 256
 )
 
@@ -97,35 +102,48 @@ func (j *cacheJanitor) sweep() {
 		}
 		dirs = append(dirs, item{name: ent.Name(), modTime: info.ModTime()})
 	}
+	sort.Slice(dirs, func(i, k int) bool { return dirs[i].modTime.Before(dirs[k].modTime) })
+	remaining := len(dirs)
 	for _, d := range dirs {
-		if now.Sub(d.modTime) > j.ttl {
-			j.remove(d.name)
+		if now.Sub(d.modTime) <= j.ttl && remaining <= j.maxDirs {
+			break
 		}
-	}
-	if len(dirs) <= j.maxDirs {
-		return
-	}
-	// Evict oldest when over limit.
-	for len(dirs) > j.maxDirs {
-		oldest := 0
-		for i := 1; i < len(dirs); i++ {
-			if dirs[i].modTime.Before(dirs[oldest].modTime) {
-				oldest = i
-			}
+		if j.remove(d.name) {
+			remaining--
 		}
-		j.remove(dirs[oldest].name)
-		dirs = append(dirs[:oldest], dirs[oldest+1:]...)
 	}
 }
 
-func (j *cacheJanitor) remove(docKey string) {
+func (j *cacheJanitor) remove(docKey string) bool {
 	if docKey == "" {
-		return
+		return false
 	}
-	_ = os.RemoveAll(filepath.Join(j.dir, docKey))
-	if j.onRemove != nil {
-		j.onRemove(docKey)
-	}
+	dir := filepath.Join(j.dir, docKey)
+	removed := false
+	_ = changes.WithDirLock(dir, func() error {
+		if ws.HasActiveDocumentSession(docKey) {
+			return nil
+		}
+		// Preserve malformed or unreadable recovery data as well as valid edits.
+		// This check and removal share the journal lock with Append.
+		journal := filepath.Join(dir, "changes", changes.FileName)
+		raw, err := os.ReadFile(journal)
+		if !os.IsNotExist(err) {
+			var blobs []string
+			if err != nil || json.Unmarshal(raw, &blobs) != nil || blobs == nil || len(blobs) != 0 {
+				return nil
+			}
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+		removed = true
+		if j.onRemove != nil {
+			j.onRemove(docKey)
+		}
+		return nil
+	})
+	return removed
 }
 
 func cacheDirSize(dir string) int64 {

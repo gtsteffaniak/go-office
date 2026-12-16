@@ -81,6 +81,25 @@ func (m *Manager) UpsertDoc(doc Document) Document {
 	return stored
 }
 
+// RegisterRevision preserves the first known routing metadata, including an
+// intentionally absent callback. A changed source or sink needs a new key.
+func (m *Manager) RegisterRevision(doc Document) Document {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	d, ok := m.docs[doc.Key]
+	if !ok {
+		doc.CreatedAt, doc.UpdatedAt = now, now
+		m.docs[doc.Key] = &doc
+		return doc
+	}
+	if doc.UserID != "" {
+		d.UserID = doc.UserID
+	}
+	d.UpdatedAt = now
+	return *d
+}
+
 func (m *Manager) Delete(key string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -8,8 +8,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/quantumx-apps/go-office/internal/convert"
 )
 
 const defaultSaveDelay = 5 * time.Second
@@ -60,6 +58,7 @@ type keyFlushCoordinator struct {
 }
 
 type saveScheduler struct {
+	handler        *Handler
 	mu             sync.Mutex
 	timers         map[string]*time.Timer
 	gen            map[string]uint64
@@ -72,6 +71,7 @@ type saveScheduler struct {
 	forceTimers    map[string]*time.Timer
 	forceOnDone    map[string]func(error)
 	forceOrigin    map[string]string
+	forceRunning   map[string]int
 	saveIntent     map[string]bool
 	pendingEndSave map[string]bool
 	flushCoords    map[string]*keyFlushCoordinator
@@ -103,6 +103,7 @@ func newSaveScheduler(cacheDir string, saver DocumentSaver, logger *slog.Logger,
 		forceTimers:    make(map[string]*time.Timer),
 		forceOnDone:    make(map[string]func(error)),
 		forceOrigin:    make(map[string]string),
+		forceRunning:   make(map[string]int),
 		saveIntent:     make(map[string]bool),
 		pendingEndSave: make(map[string]bool),
 		flushCoords:    make(map[string]*keyFlushCoordinator),
@@ -188,7 +189,7 @@ func (h *Handler) Stop() {
 	if err := waitDocumentOpens(ctx); err != nil && h.Logger != nil {
 		h.Logger.Debug("coauthoring open drain", "err", err)
 	}
-	ClearAllSessions()
+	h.clearOwnedSessions()
 }
 
 func (s *saveScheduler) isFlushRunning(docKey string) bool {
@@ -205,12 +206,45 @@ func (s *saveScheduler) isFlushRunning(docKey string) bool {
 func (s *saveScheduler) coord(docKey string) *keyFlushCoordinator {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.coordLocked(docKey)
+}
+
+func (s *saveScheduler) coordLocked(docKey string) *keyFlushCoordinator {
 	c, ok := s.flushCoords[docKey]
 	if !ok {
 		c = &keyFlushCoordinator{}
 		s.flushCoords[docKey] = c
 	}
 	return c
+}
+
+// hasUnsettledFlush includes work that has not yet reached the flush
+// coordinator. A writer handoff must not race a timer starting an old job.
+func (s *saveScheduler) hasUnsettledFlush(docKey string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.timers[docKey] != nil || s.forceTimers[docKey] != nil || s.forceRunning[docKey] > 0 {
+		return true
+	}
+	c := s.flushCoords[docKey]
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.running
+}
+
+// resetWriterIntent clears only protocol hints. It does not cancel or discard
+// scheduled saves or journaled edits and is called only at clean handoff.
+func (s *saveScheduler) resetWriterIntent(docKey string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.saveIntent, docKey)
+	delete(s.pendingEndSave, docKey)
 }
 
 func (s *saveScheduler) markSaveIntent(docKey string) {
@@ -279,12 +313,32 @@ func (s *saveScheduler) armForceSave(docKey, origin string, onDone func(error)) 
 	}
 	s.forceOnDone[docKey] = onDone
 	s.forceOrigin[docKey] = origin
-	s.forceTimers[docKey] = time.AfterFunc(s.forceFallback, func() {
-		onDone, origin := s.takeForceSave(docKey)
+	var timer *time.Timer
+	timer = time.AfterFunc(s.forceFallback, func() {
+		s.mu.Lock()
+		if s.forceTimers[docKey] != timer {
+			s.mu.Unlock()
+			return
+		}
+		onDone, origin := s.takeForceSaveLocked(docKey)
+		s.forceRunning[docKey]++
+		s.mu.Unlock()
+		defer func() {
+			s.mu.Lock()
+			if s.forceRunning[docKey]--; s.forceRunning[docKey] == 0 {
+				delete(s.forceRunning, docKey)
+			}
+			s.mu.Unlock()
+		}()
 		if onDone == nil {
 			return
 		}
-		if !hasPendingChanges(filepath.Join(s.cacheDir, docKey)) {
+		pending, err := maxChangeIndex(filepath.Join(s.cacheDir, docKey))
+		if err != nil {
+			onDone(err)
+			return
+		}
+		if pending == 0 {
 			// Editor sent forceSaveStart with nothing to flush (no change blobs arrived).
 			if s.logger != nil {
 				s.logger.Debug("forceSave fallback: no pending changes", "key", docKey)
@@ -295,12 +349,17 @@ func (s *saveScheduler) armForceSave(docKey, origin string, onDone func(error)) 
 		// Fallback when endSaveChanges never arrives (stale pending changes).
 		s.scheduleDone(docKey, origin, true, onDone)
 	})
+	s.forceTimers[docKey] = timer
 	s.mu.Unlock()
 }
 
 func (s *saveScheduler) takeForceSave(docKey string) (func(error), string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.takeForceSaveLocked(docKey)
+}
+
+func (s *saveScheduler) takeForceSaveLocked(docKey string) (func(error), string) {
 	if t, ok := s.forceTimers[docKey]; ok {
 		t.Stop()
 		delete(s.forceTimers, docKey)
@@ -331,7 +390,13 @@ func (s *saveScheduler) submitFlush(docKey string, job flushJob) {
 		}
 		return
 	}
-	coord := s.coord(docKey)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.submitFlushLocked(docKey, job)
+}
+
+func (s *saveScheduler) submitFlushLocked(docKey string, job flushJob) {
+	coord := s.coordLocked(docKey)
 	coord.mu.Lock()
 	if coord.running {
 		coord.queued = s.mergeFlushJob(coord.queued, job)
@@ -352,22 +417,23 @@ func (s *saveScheduler) submitFlush(docKey string, job flushJob) {
 			}
 
 			coord.mu.Lock()
-			after := coord.afterRun
-			coord.afterRun = nil
-			if coord.queued == nil {
-				coord.running = false
+			for len(coord.afterRun) > 0 {
+				after := coord.afterRun
+				coord.afterRun = nil
 				coord.mu.Unlock()
 				for _, fn := range after {
 					fn(err)
 				}
+				coord.mu.Lock()
+			}
+			if coord.queued == nil {
+				coord.running = false
+				coord.mu.Unlock()
 				return
 			}
 			current = *coord.queued
 			coord.queued = nil
 			coord.mu.Unlock()
-			for _, fn := range after {
-				fn(err)
-			}
 		}
 	}()
 }
@@ -415,8 +481,6 @@ func (s *saveScheduler) mergeFlushJob(existing *flushJob, job flushJob) *flushJo
 }
 
 func (s *saveScheduler) runOneFlush(docKey, origin string, force bool) error {
-	docCache := filepath.Join(s.cacheDir, docKey)
-
 	s.logger.Debug("document flush start", "key", docKey, "force", force)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
@@ -431,14 +495,10 @@ func (s *saveScheduler) runOneFlush(docKey, origin string, force bool) error {
 
 	if err != nil {
 		s.logger.Error("document flush failed", "key", docKey, "err", err)
-		if convert.NonRecoverableConvertError(err) {
-			clearChanges(docCache)
-		} else {
-			notifyForceSaveResult(docKey, false)
-		}
+		notifyForceSaveResult(s.handler, docKey, false)
 		// Tell clients the flush failed. Without this the editor keeps believing the save
 		// succeeded, because unSaveLock already cleared its retry timer.
-		broadcastSaveOutcome(docKey, SaveOutcome{
+		broadcastSaveOutcome(s.handler, docKey, SaveOutcome{
 			Key:      docKey,
 			Success:  false,
 			Force:    force,
@@ -449,13 +509,7 @@ func (s *saveScheduler) runOneFlush(docKey, origin string, force bool) error {
 	}
 
 	s.logger.Debug("document flush ok", "key", docKey, "force", force, "rolledBack", detail.RolledBack)
-	// finalizePersist already acknowledges converted blobs. Only clear an empty
-	// journal; do not compare counts before/after flush — acknowledging shrinks the
-	// journal and can look like "no progress" even when new blobs arrived mid-flush.
-	if !hasPendingChanges(docCache) {
-		clearChanges(docCache)
-	}
-	broadcastSaveOutcome(docKey, SaveOutcome{
+	broadcastSaveOutcome(s.handler, docKey, SaveOutcome{
 		Key:        docKey,
 		Success:    true,
 		Force:      force,
@@ -487,13 +541,12 @@ func (s *saveScheduler) scheduleDone(docKey, origin string, force bool, onDone f
 	}
 	job := flushJob{origin: origin, force: force, onDone: onDone}
 	if delay == 0 {
+		s.submitFlushLocked(docKey, job)
 		s.mu.Unlock()
-		s.submitFlush(docKey, job)
 		return
 	}
 	s.timers[docKey] = time.AfterFunc(delay, func() {
 		s.mu.Lock()
-		delete(s.timers, docKey)
 		if s.gen[docKey] != gen {
 			s.mu.Unlock()
 			if onDone != nil {
@@ -501,8 +554,9 @@ func (s *saveScheduler) scheduleDone(docKey, origin string, force bool, onDone f
 			}
 			return
 		}
+		delete(s.timers, docKey)
+		s.submitFlushLocked(docKey, job)
 		s.mu.Unlock()
-		s.submitFlush(docKey, job)
 	})
 	s.mu.Unlock()
 }
@@ -617,6 +671,9 @@ func (h *Handler) handleForceSaveStart(sess *session, docKey string, r *http.Req
 
 	origin := CoauthoringOrigin(h.PublicOrigin, r)
 	onDone := func(flushErr error) {
+		if !sess.acceptsWriterResults(h) {
+			return
+		}
 		success := flushErr == nil
 		if h.Logger != nil {
 			if flushErr != nil {
@@ -708,8 +765,16 @@ func (h *Handler) handleSaveChanges(sess *session, msg map[string]any, docKey st
 			h.Logger.Error("saveChanges index failed", "key", docKey, "err", err)
 		}
 		index, err = appendChanges(docCache, blobs)
-		if err != nil && h.Logger != nil {
-			h.Logger.Error("saveChanges write failed", "key", docKey, "err", err)
+		if err != nil {
+			if h.Logger != nil {
+				h.Logger.Error("saveChanges write failed", "key", docKey, "err", err)
+			}
+			notifyForceSaveResult(h, docKey, false)
+			broadcastSaveOutcome(h, docKey, SaveOutcome{
+				Key: docKey, Success: false, Force: messageBool(msg, "reSave"),
+				Sequence: h.Scheduler.nextOutcomeSeq(docKey), Error: err.Error(),
+			})
+			return
 		} else if h.Logger != nil {
 			first := ""
 			if len(blobs) > 0 {
@@ -778,9 +843,12 @@ func (h *Handler) handleSaveChanges(sess *session, msg map[string]any, docKey st
 	h.Scheduler.schedule(docKey, origin, force)
 }
 
-func notifyForceSaveResult(docKey string, success bool) {
+func notifyForceSaveResult(h *Handler, docKey string, success bool) {
 	now := time.Now().UnixMilli()
 	forEachSession(docKey, func(s *session) {
+		if h != nil && !s.acceptsWriterResults(h) {
+			return
+		}
 		pkt, err := socketMessage(map[string]any{
 			"type": "forceSave",
 			"messages": map[string]any{

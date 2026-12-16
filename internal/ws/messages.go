@@ -97,6 +97,10 @@ func packetTypes(packets []string) []string {
 			out = append(out, "namespace")
 			continue
 		}
+		if strings.HasPrefix(p, "44") {
+			out = append(out, "namespaceError")
+			continue
+		}
 		if p == "6" {
 			out = append(out, "noop")
 			continue

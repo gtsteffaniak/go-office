@@ -22,7 +22,7 @@ Embedded Go document server library compatible with ONLYOFFICE / Euro-Office bro
 - Coauthoring over Engine.IO **polling** (WebSocket upgrade returns 501; sdkjs falls back automatically)
 - Demo UI, sample matrix, and Playwright E2E in CI
 - Runtime asset discovery/fetch via `DiscoverAssets`, `FetchAssets`, and `EnsureAssets` (caller-controlled; `office.New` never downloads)
-- Demo warm endpoint (`GET /demo/warm`) pre-converts samples; coauthoring session reset on config (`BuildEditorConfig`, `POST /session/reset`)
+- Demo warm endpoint (`GET /demo/warm`) pre-converts samples; one writable editor at a time per document key
 - Browser spell-check (Hunspell in `spell.wasm`, dictionaries at `/dictionaries/`; no `/spellchecker/` service)
 
 ## Quick start (Makefile)
@@ -101,7 +101,7 @@ Open **http://localhost:8080/** and **http://localhost:8080/demo/**.
 | `/demo/view?file=sample-files/sample.docx` | Editor viewer |
 | `/health` | Health check (JSON) |
 | `/healthcheck` | ONLYOFFICE-compatible health (`true`) |
-| `/session/reset?key=` | Clear coauthoring session before editor reload (POST, `204`) |
+| `/session/reset?key=` | Deprecated compatibility no-op (POST, `204`); cannot revoke an editor |
 | `/web-apps/apps/api/documents/api.js` | Integrator `api.js` |
 
 ## Library integration

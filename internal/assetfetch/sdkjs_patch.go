@@ -41,6 +41,24 @@ var (
 	cellOpenFromBinNoInitBug = []byte("OpenDocumentFromBinNoInit=function(gObject){AscFonts.IsCheckSymbols=!0,(new AscCommonExcel.BinaryFileReader).Read(gObject,this.wbModel),AscFonts.IsCheckSymbols=!1}")
 	cellOpenFromBinNoInitFix = []byte("OpenDocumentFromBinNoInit=function(gObject){AscFonts.IsCheckSymbols=!0,AscFormat.ExecuteNoHistory(function(){(new AscCommonExcel.BinaryFileReader).Read(gObject,this.wbModel)},this,[],!0),AscFonts.IsCheckSymbols=!1}")
 
+	// Restore the SDK's ordinary transport selection on already-prepared assets:
+	// the worker bootstrap fix below addresses both shared and dedicated modes.
+	wordSpellWorkerShared    = []byte(`this.SpellCheckApi.worker=new CSpellchecker({"enginePath":"../../../../sdkjs/common/spell/spell","dictionariesPath":"./../../../../dictionaries"})`)
+	wordSpellWorkerDedicated = []byte(`this.SpellCheckApi.worker=new CSpellchecker({"enginePath":"../../../../sdkjs/common/spell/spell","dictionariesPath":"./../../../../dictionaries","useShared":!1})`)
+
+	// Emscripten consumes onRuntimeInitialized during run(), and aborts if
+	// it is assigned afterwards. Register the hook and construct the worker
+	// state before starting WASM, even when instantiation completes promptly.
+	spellRuntimeStart        = []byte(`var wasmExports;createWasm();run();self.spellchecker=null;`)
+	spellRuntimeDeferred     = []byte(`var wasmExports;self.spellchecker=null;`)
+	spellRuntimeHook         = []byte(`Module.onRuntimeInitialized=function(){self.onEngineInit()}}`)
+	spellRuntimeHookAndStart = []byte(`}Module.onRuntimeInitialized=function(){self.onEngineInit()};createWasm();run();`)
+
+	// PDF inherits this API but its logic document has no RestartSpellCheck.
+	// A worker failure/fallback must not throw while opening that document.
+	wordSpellRestartBug = []byte(`asc_docs_api.prototype.asc_restartCheckSpelling=function(){let oLogicDocument=this.private_GetLogicDocument();oLogicDocument&&oLogicDocument.RestartSpellCheck()}`)
+	wordSpellRestartFix = []byte(`asc_docs_api.prototype.asc_restartCheckSpelling=function(){let oLogicDocument=this.private_GetLogicDocument();oLogicDocument&&typeof oLogicDocument.RestartSpellCheck==="function"&&oLogicDocument.RestartSpellCheck()}`)
+
 	wordInitEditorBug = []byte("asc_docs_api.prototype.InitEditor=function(){this.WordControl.m_oLogicDocument=new AscCommonWord.CDocument(this.WordControl.m_oDrawingDocument),this.WordControl.m_oDrawingDocument.m_oLogicDocument=this.WordControl.m_oLogicDocument")
 	wordInitEditorFix = []byte("asc_docs_api.prototype.InitEditor=function(){AscFormat.ExecuteNoHistory(function(){this.WordControl.m_oLogicDocument=new AscCommonWord.CDocument(this.WordControl.m_oDrawingDocument)},this,[],!0),this.WordControl.m_oDrawingDocument.m_oLogicDocument=this.WordControl.m_oLogicDocument")
 
@@ -127,6 +145,8 @@ func patchSDKJS(outDir string) error {
 		// and any document server verifying JWTs rejects every session.
 		{filepath.Join(outDir, "sdkjs", "cell", "sdk-all-min.js"), coauthoringTokenBug, coauthoringTokenFix, false, [][]byte{coauthoringTokenFixSuperseded}},
 
+		{filepath.Join(outDir, "sdkjs", "word", "sdk-all-min.js"), wordSpellWorkerDedicated, wordSpellWorkerShared, false, nil},
+		{filepath.Join(outDir, "sdkjs", "word", "sdk-all-min.js"), wordSpellRestartBug, wordSpellRestartFix, false, nil},
 		{filepath.Join(outDir, "sdkjs", "word", "sdk-all-min.js"), wordInitEditorBug, wordInitEditorFix, false, nil},
 		{filepath.Join(outDir, "sdkjs", "word", "sdk-all-min.js"), wordBeforeOpenBug, wordBeforeOpenFix, false, nil},
 		{filepath.Join(outDir, "sdkjs", "word", "sdk-all-min.js"), wordOpenFromBinBug, wordOpenFromBinFix, false, nil},
@@ -141,6 +161,33 @@ func patchSDKJS(outDir string) error {
 		if err := patchSDKJSBundle(patch.path, patch.buggy, patch.fixed, patch.optional, patch.superseded...); err != nil {
 			return err
 		}
+	}
+	return patchSpellRuntime(filepath.Join(outDir, "sdkjs", "common", "spell", "spell", "spell.js"))
+}
+
+// Apply the two edits together so an unknown worker is never left unable to start.
+func patchSpellRuntime(path string) error {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("assetfetch: read spellcheck worker: %w", err)
+	}
+	if bytes.Count(data, spellRuntimeHookAndStart) == 1 &&
+		bytes.Count(data, spellRuntimeDeferred) == 1 &&
+		!bytes.Contains(data, spellRuntimeStart) && !bytes.Contains(data, spellRuntimeHook) {
+		return nil
+	}
+	if bytes.Count(data, spellRuntimeStart) != 1 || bytes.Count(data, spellRuntimeHook) != 1 ||
+		bytes.Index(data, spellRuntimeStart) >= bytes.Index(data, spellRuntimeHook) ||
+		bytes.Contains(data, spellRuntimeHookAndStart) {
+		return fmt.Errorf("assetfetch: unsupported spellcheck worker %s", path)
+	}
+	data = bytes.Replace(data, spellRuntimeStart, spellRuntimeDeferred, 1)
+	data = bytes.Replace(data, spellRuntimeHook, spellRuntimeHookAndStart, 1)
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		return fmt.Errorf("assetfetch: write spellcheck worker: %w", err)
 	}
 	return nil
 }

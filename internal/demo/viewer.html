@@ -266,6 +266,12 @@
               onError: function (event) {
                 var detail = event && event.data;
                 var code = event && event.code;
+                if (detail && typeof detail === "object") {
+                  if (detail.errorCode != null) {
+                    code = detail.errorCode;
+                  }
+                  detail = typeof detail.errorDescription === "string" ? detail.errorDescription : "";
+                }
                 var msg = "Editor error";
                 if (detail != null && detail !== "") {
                   msg = String(detail);

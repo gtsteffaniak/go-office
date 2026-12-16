@@ -56,10 +56,6 @@ const (
 	closeCodeJWTError   = 4006
 )
 
-func closePacket(code int) string {
-	return closeWithReason(code, "")
-}
-
 // The SDK's _onDrop reads top-level code/description and closes its authoring
 // transport. A message of type "close" is client-to-server, not a refusal.
 func closeWithReason(code int, reason string) string {
@@ -70,6 +66,18 @@ func closeWithReason(code int, reason string) string {
 		return ""
 	}
 	return pkt
+}
+
+// connectErrorPacket is Engine.IO message (4) + Socket.IO CONNECT_ERROR (4).
+// The pinned SDK's connect_error handler reads err.data.code/description.
+func connectErrorPacket(code int, reason string) string {
+	raw, err := json.Marshal(map[string]any{
+		"message": reason, "data": map[string]any{"code": code, "description": reason},
+	})
+	if err != nil {
+		return ""
+	}
+	return "44" + string(raw)
 }
 
 func parsePostPackets(body string) []string {

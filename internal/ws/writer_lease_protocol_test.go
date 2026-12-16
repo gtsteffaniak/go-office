@@ -59,6 +59,55 @@ func mustDenyWriter(t *testing.T, body string) {
 	}
 }
 
+func mustRefuseConnect(t *testing.T, body string, code int) {
+	t.Helper()
+	if !strings.HasPrefix(body, "44") || strings.Contains(body, "\x1e") {
+		t.Fatalf("initial refusal must be a Socket.IO CONNECT_ERROR only: %q", body)
+	}
+	var refusal struct {
+		Message string `json:"message"`
+		Data    struct {
+			Code        int    `json:"code"`
+			Description string `json:"description"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(body[2:]), &refusal); err != nil {
+		t.Fatalf("decode CONNECT_ERROR: %v", err)
+	}
+	if refusal.Data.Code != code || refusal.Message == "" || refusal.Message != refusal.Data.Description {
+		t.Fatalf("CONNECT_ERROR must carry the SDK's code and description: %+v", refusal)
+	}
+}
+
+func TestSingleWriterRefusesInitialSocketIOConnectWithoutAdmittingWriter(t *testing.T) {
+	ws.ResetSessionsForTest()
+	cache := t.TempDir()
+	opener := newHookOpener()
+	saver := &recordingSaver{}
+	h := ws.NewWithOptions(ws.HandlerOptions{Version: "9.3.4", CacheDir: cache, Saver: saver, OpenHook: opener})
+	h.PollHold = 0
+	t.Cleanup(h.Stop)
+	const key = "same-fixture"
+	alice := primeWriter(t, h, key, "alice")
+	bob := handshakeSID(t, h, key)
+	packet := `40{"data":{"type":"auth","docid":"same-fixture","mode":"edit","user":{"id":"bob"},"openCmd":{"c":"open","id":"same-fixture","format":"xlsx","url":"http://localhost/sample.xlsx"}}}`
+	postWriterPacket(h, key, bob, packet)
+	refusal := pollingGet(t, h, key, bob)
+	mustRefuseConnect(t, refusal, 4004)
+	if !strings.Contains(refusal, "active editor") || opener.count(key) != 0 {
+		t.Fatalf("busy editor must receive a reason without opening a new document: %s", refusal)
+	}
+	postWriterPacket(h, key, bob, writePacket)
+	mustDenyWriter(t, pollingGet(t, h, key, bob))
+	if n, err := changes.Count(filepath.Join(cache, key)); err != nil || n != 0 {
+		t.Fatalf("refused client modified journal: count=%d err=%v", n, err)
+	}
+	postWriterPacket(h, key, alice, lockPacket)
+	if out := pollingGet(t, h, key, alice); !strings.Contains(out, `"user":"alice1"`) {
+		t.Fatalf("first editor lost the lease: %s", out)
+	}
+}
+
 func TestSingleWriterPollingLeaseAndResume(t *testing.T) {
 	ws.ResetSessionsForTest()
 	cache := t.TempDir()

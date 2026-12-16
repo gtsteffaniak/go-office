@@ -318,7 +318,7 @@ func TestEditorConfigRefreshAndLegacyResetKeepActiveRevision(t *testing.T) {
 		DocumentURL: "http://example/doc", CallbackURL: "http://example/callback",
 		UserID: "first",
 	}
-	if _, err := srv.BuildEditorConfig(context.Background(), req); err != nil {
+	if _, err = srv.BuildEditorConfig(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
 	req.StoragePath, req.DocumentURL, req.CallbackURL, req.FileType, req.UserID =
@@ -327,8 +327,11 @@ func TestEditorConfigRefreshAndLegacyResetKeepActiveRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	doc := cfg["document"].(map[string]any)
-	editor := cfg["editorConfig"].(map[string]any)
+	doc, docOK := cfg["document"].(map[string]any)
+	editor, editorOK := cfg["editorConfig"].(map[string]any)
+	if !docOK || !editorOK {
+		t.Fatalf("missing document or editor configuration: %v", cfg)
+	}
 	if doc["url"] != "http://example/doc" || doc["fileType"] != "docx" || editor["callbackUrl"] != "http://example/callback" {
 		t.Fatalf("config refresh changed registered revision: %v", cfg)
 	}

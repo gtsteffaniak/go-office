@@ -32,7 +32,8 @@ type Handler struct {
 	Scheduler         *saveScheduler
 	saver             DocumentSaver
 	cacheDir          string
-	writers           sync.Map
+	writersMu         sync.Mutex
+	writers           map[string]*writerLease
 	writerIdleTimeout time.Duration
 }
 
@@ -229,14 +230,15 @@ func (h *Handler) servePolling(w http.ResponseWriter, r *http.Request, docKey st
 				_, _ = w.Write([]byte("ok"))
 				return
 			case strings.HasPrefix(packet, "40"), strings.HasPrefix(packet, "42"):
-				if req, ok := parseAuthPacket(packet); ok {
-					req, err := authorizeEditorAuth(h.JWTSecret, req, docKey)
+				if rawAuth, ok := parseAuthPacket(packet); ok {
+					isConnect := strings.HasPrefix(packet, "40")
+					req, err := authorizeEditorAuth(h.JWTSecret, rawAuth, docKey)
 					if err != nil {
 						if lease.owner == sess {
 							h.detachWriter(lease)
 						}
 						h.Logger.Warn("coauthoring auth rejected", "key", docKey, "err", err)
-						sess.enqueue(closePacket(closeCodeJWTError))
+						sess.rejectAuth(isConnect, closeCodeJWTError, "Editor authorization failed.")
 						_, _ = w.Write([]byte("ok"))
 						return
 					}
@@ -246,12 +248,12 @@ func (h *Handler) servePolling(w http.ResponseWriter, r *http.Request, docKey st
 							h.detachWriter(lease)
 						}
 						h.Logger.Info("coauthoring admission refused", "key", docKey, "reason", reason)
-						sess.enqueue(closeWithReason(closeCodeAccessDeny, reason))
+						sess.rejectAuth(isConnect, closeCodeAccessDeny, reason)
 						_, _ = w.Write([]byte("ok"))
 						return
 					}
 					open := sess.needsDocumentOpen(req)
-					if strings.HasPrefix(packet, "40") {
+					if isConnect {
 						sess.onConnectVerified(&req, open)
 					} else if !open {
 						sess.onAuth(req)

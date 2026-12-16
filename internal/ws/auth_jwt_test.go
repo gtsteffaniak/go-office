@@ -64,22 +64,13 @@ func TestRejectedJWTClosesSession(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		out += pollingGet(t, h, docKey, sid)
-		if strings.Contains(out, `"type":"drop"`) {
+		if strings.HasPrefix(out, "44") {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	if !strings.Contains(out, `"type":"drop"`) {
-		t.Fatalf("expected a drop packet for a rejected JWT, got %q", out)
-	}
-	// 4006 = c_oCloseCode.jwtError, which sdkjs surfaces as an editor error.
-	if !strings.Contains(out, "4006") {
-		t.Fatalf("expected close code 4006 (jwtError), got %q", out)
-	}
-	if strings.Contains(out, `"type":"documentOpen"`) {
-		t.Fatalf("document must not open with a rejected JWT: %q", out)
-	}
+	mustRefuseConnect(t, out, 4006)
 }
 
 // TestValidJWTOpensDocument confirms the rejection path does not break valid sessions.
@@ -104,7 +95,7 @@ func TestValidJWTOpensDocument(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	if strings.Contains(out, `"type":"drop"`) {
+	if strings.Contains(out, `"type":"drop"`) || strings.HasPrefix(out, "44") {
 		t.Fatalf("valid JWT must not be closed: %q", out)
 	}
 	if !strings.Contains(out, `"type":"documentOpen"`) {
@@ -128,14 +119,12 @@ func TestMissingJWTFailsClosed(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		out += pollingGet(t, h, docKey, sid)
-		if strings.Contains(out, `"type":"drop"`) {
+		if strings.HasPrefix(out, "44") {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !strings.Contains(out, `"type":"drop"`) {
-		t.Fatalf("missing JWT must fail closed, got %q", out)
-	}
+	mustRefuseConnect(t, out, 4006)
 }
 
 // TestJWTDisabledAllowsPlainToken preserves the no-secret deployment: verification is off, so
@@ -165,7 +154,7 @@ func TestJWTDisabledAllowsPlainToken(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if strings.Contains(out, `"type":"drop"`) {
+	if strings.Contains(out, `"type":"drop"`) || strings.HasPrefix(out, "44") {
 		t.Fatalf("JWT disabled must not close the session: %q", out)
 	}
 	if !strings.Contains(out, `"type":"documentOpen"`) {
@@ -214,7 +203,5 @@ func TestSignedWriterIdentityIsNotOverriddenByAuthPacket(t *testing.T) {
 	}
 	sid := handshakeSID(t, h, key)
 	postWriterPacket(h, key, sid, connectPacket(key, token)) // packet says "demo"
-	if out := pollingGet(t, h, key, sid); !strings.Contains(out, `"code":4006`) || strings.Contains(out, `"type":"auth"`) {
-		t.Fatalf("signed identity mismatch must refuse authorization: %s", out)
-	}
+	mustRefuseConnect(t, pollingGet(t, h, key, sid), 4006)
 }

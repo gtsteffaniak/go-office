@@ -27,8 +27,17 @@ type writerLease struct {
 }
 
 func (h *Handler) leaseFor(key string) *writerLease {
-	existing, _ := h.writers.LoadOrStore(key, &writerLease{})
-	return existing.(*writerLease)
+	h.writersMu.Lock()
+	defer h.writersMu.Unlock()
+	if h.writers == nil {
+		h.writers = make(map[string]*writerLease)
+	}
+	if existing := h.writers[key]; existing != nil {
+		return existing
+	}
+	lease := &writerLease{}
+	h.writers[key] = lease
+	return lease
 }
 
 func (h *Handler) expireWriter(lease *writerLease, now time.Time) {

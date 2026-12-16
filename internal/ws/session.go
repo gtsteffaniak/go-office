@@ -395,10 +395,18 @@ func (s *session) syncConfigEpochLocked() {
 	}
 }
 
-func (s *session) shouldLogReconnect(req authRequest) bool {
+// A Socket.IO namespace is not connected until its initial 40 is accepted.
+// Use CONNECT_ERROR at that point: the SDK does not deliver ordinary drop
+// messages to the application before namespace connection succeeds.
+func (s *session) rejectAuth(isConnect bool, code int, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.documentOpened && s.isReconnectAuth(req)
+	packet := closeWithReason(code, reason)
+	if isConnect && !s.namespaceAck {
+		packet = connectErrorPacket(code, reason)
+	}
+	s.outbox = append(s.outbox, packet)
+	s.signalWaitersLocked()
 }
 
 func (s *session) onConnect(authData []byte, deferAuth bool) {

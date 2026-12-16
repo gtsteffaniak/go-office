@@ -60,7 +60,7 @@ function pngRedPixelCount(png: Buffer): number {
   return red;
 }
 
-async function enableSpellcheckProbe(frame: FrameLocator): Promise<void> {
+async function enableSpellcheckProbe(frame: FrameLocator, report: (name: string, data: unknown) => Promise<void>): Promise<void> {
   const body = frame.locator("body");
   await expect.poll(() => body.evaluate(() => {
     const api = (window as { Asc?: { editor?: Record<string, unknown> } }).Asc?.editor;
@@ -69,11 +69,32 @@ async function enableSpellcheckProbe(frame: FrameLocator): Promise<void> {
       typeof worker?.command === "function" && typeof worker.oncommand === "function";
   }), { message: "the editor must initialize the spellcheck worker transport", timeout: 45_000 }).toBe(true);
 
-  // Consume the probe response at the transport; only document hits reach the editor.
-  await body.evaluate(waitForLiveDictionary, {
-    probeId: "__playwright_readiness_" + Math.random().toString(36).slice(2),
-    language: 1033, control: "document", misspelling: SAMPLE_MISSPELLING, timeoutMs: 30_000,
+  const workerMode = () => body.evaluate(() => {
+    const editor = (window as { Asc?: { editor?: Record<string, unknown> } }).Asc?.editor;
+    const adapter = (editor?.SpellCheckApi as {
+      worker?: { isUseSharedWorker?: boolean; useWasm?: boolean; worker?: Worker | SharedWorker };
+    } | undefined)?.worker;
+    return {
+      shared: adapter?.isUseSharedWorker,
+      wasm: adapter?.useWasm,
+      transport: adapter?.worker?.constructor.name,
+    };
   });
+  const initial = await workerMode();
+  await report("spellcheck worker before probe", initial);
+  expect(initial).toMatchObject({ shared: false, transport: "Worker" });
+
+  // Consume the probe response at the transport; only document hits reach the editor.
+  try {
+    await body.evaluate(waitForLiveDictionary, {
+      probeId: "__playwright_readiness_" + Math.random().toString(36).slice(2),
+      language: 1033, control: "document", misspelling: SAMPLE_MISSPELLING, timeoutMs: 30_000,
+    });
+  } catch (error) {
+    await report("spellcheck worker after failed probe", await workerMode());
+    throw error;
+  }
+  await report("spellcheck dictionary reply", { acceptedControl: true, rejectedMisspelling: true });
 
   await frame.locator("body").evaluate(() => {
     const w = window as {
@@ -137,6 +158,11 @@ async function selectWordViaSearch(frame: FrameLocator, word: string): Promise<v
 }
 
 test("browser spellcheck marks misspelled words", async ({ page, request }, info) => {
+  const spellWorkerPaths: string[] = [];
+  page.on("worker", (worker) => {
+    const pathname = new URL(worker.url()).pathname;
+    if (/\/spell\/(?:spell|spell_ie)\.js$/.test(pathname)) spellWorkerPaths.push(pathname);
+  });
   const dicRes = await request.get("/dictionaries/en_US/en_US.dic");
   expect(dicRes.status()).toBe(200);
   const deRes = await request.get("/dictionaries/de_DE/de_DE.dic");
@@ -165,17 +191,28 @@ test("browser spellcheck marks misspelled words", async ({ page, request }, info
 
   const frame = getEditorFrame(page, "word");
 
-  await enableSpellcheckProbe(frame);
+  const report = (name: string, data: unknown) => info.attach(name, {
+    body: JSON.stringify(data), contentType: "application/json",
+  });
+  try {
+    await enableSpellcheckProbe(frame, report);
 
-  await expect
-    .poll(
-      async () => {
-        const hits = await readWorkerHits(frame);
-        return hits.some((h) => h.word.includes(SAMPLE_MISSPELLING) && h.correct === false);
-      },
-      { message: "the live dictionary must classify the actual document token", timeout: 60_000, intervals: [500, 1000, 2000, 3000] },
-    )
-    .toBe(true);
+    await expect
+      .poll(
+        async () => {
+          const hits = await readWorkerHits(frame);
+          return hits.some((h) => h.word.includes(SAMPLE_MISSPELLING) && h.correct === false);
+        },
+        { message: "the live dictionary must classify the actual document token", timeout: 60_000, intervals: [500, 1000, 2000, 3000] },
+      )
+      .toBe(true);
+  } finally {
+    const hits = await readWorkerHits(frame).catch((): SpellWorkerHit[] => []);
+    await report("spellcheck document responses", {
+      wordCount: hits.length, incorrectCount: hits.filter((hit) => !hit.correct).length,
+      workerPaths: spellWorkerPaths,
+    });
+  }
 
   await frame.locator("body").evaluate(() => new Promise((r) => setTimeout(r, 2_000)));
   await selectWordViaSearch(frame, SAMPLE_MISSPELLING);

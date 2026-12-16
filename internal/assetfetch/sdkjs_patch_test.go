@@ -236,7 +236,7 @@ func TestPatchSDKJSRejectsMissingTokenAnchor(t *testing.T) {
 	// All other required patches present, but the token anchor removed.
 	var b bytes.Buffer
 	for _, p := range []struct{ bug []byte }{
-		{wordInitEditorBug}, {wordBeforeOpenBug}, {wordOpenFromBinBug}, {wordOpenFromZipBug},
+		{wordSpellWorkerShared}, {wordInitEditorBug}, {wordBeforeOpenBug}, {wordOpenFromBinBug}, {wordOpenFromZipBug},
 	} {
 		b.Write(p.bug)
 		b.WriteByte(',')
@@ -255,7 +255,7 @@ func requiredAnchorsFor(editor string) [][]byte {
 	case "cell":
 		return [][]byte{cellOpenFromBinNoInitBug}
 	case "word":
-		return [][]byte{wordInitEditorBug, wordBeforeOpenBug, wordOpenFromBinBug, wordOpenFromZipBug}
+		return [][]byte{wordSpellWorkerShared, wordInitEditorBug, wordBeforeOpenBug, wordOpenFromBinBug, wordOpenFromZipBug}
 	case "slide":
 		return [][]byte{slideInitEditorBug, slideOpenFromBinBug}
 	default:
@@ -315,5 +315,41 @@ func TestPatchSDKJSKeepsCustomXmlManagerOutOfHistory(t *testing.T) {
 	}
 	if !bytes.Equal(got, again) {
 		t.Fatal("patch is not idempotent")
+	}
+}
+
+func TestWordSpellWorkerPatch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		input   []byte
+		wantErr bool
+	}{
+		{"pinned constructor", wordSpellWorkerShared, false},
+		{"already dedicated", wordSpellWorkerDedicated, false},
+		{"unknown constructor", []byte("new CSpellchecker({})"), true},
+		{"ambiguous constructor", bytes.Repeat(wordSpellWorkerShared, 2), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "sdk-all-min.js")
+			if err := os.WriteFile(path, tc.input, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 2; i++ {
+				if err := patchSDKJSBundle(path, wordSpellWorkerShared, wordSpellWorkerDedicated, false); (err != nil) != tc.wantErr {
+					t.Fatalf("patch pass %d: got %v; want error=%t", i, err, tc.wantErr)
+				}
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := wordSpellWorkerDedicated
+			if tc.wantErr {
+				want = tc.input
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("unexpected output: %s", got)
+			}
+		})
 	}
 }

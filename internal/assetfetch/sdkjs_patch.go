@@ -41,6 +41,14 @@ var (
 	cellOpenFromBinNoInitBug = []byte("OpenDocumentFromBinNoInit=function(gObject){AscFonts.IsCheckSymbols=!0,(new AscCommonExcel.BinaryFileReader).Read(gObject,this.wbModel),AscFonts.IsCheckSymbols=!1}")
 	cellOpenFromBinNoInitFix = []byte("OpenDocumentFromBinNoInit=function(gObject){AscFonts.IsCheckSymbols=!0,AscFormat.ExecuteNoHistory(function(){(new AscCommonExcel.BinaryFileReader).Read(gObject,this.wbModel)},this,[],!0),AscFonts.IsCheckSymbols=!1}")
 
+	// Scope the pinned Word editor’s Hunspell engine to its document. The shared
+	// variant has a single queue for all ports, so a stalled port/dictionary can
+	// block another document’s checks. The SDK’s dedicated mode uses the same
+	// WASM and dictionaries; it trades sharing for independent worker lifetimes.
+	// This constructor is in Word's sdk-all-min.js only in the pinned release.
+	wordSpellWorkerShared    = []byte(`this.SpellCheckApi.worker=new CSpellchecker({"enginePath":"../../../../sdkjs/common/spell/spell","dictionariesPath":"./../../../../dictionaries"})`)
+	wordSpellWorkerDedicated = []byte(`this.SpellCheckApi.worker=new CSpellchecker({"enginePath":"../../../../sdkjs/common/spell/spell","dictionariesPath":"./../../../../dictionaries","useShared":!1})`)
+
 	wordInitEditorBug = []byte("asc_docs_api.prototype.InitEditor=function(){this.WordControl.m_oLogicDocument=new AscCommonWord.CDocument(this.WordControl.m_oDrawingDocument),this.WordControl.m_oDrawingDocument.m_oLogicDocument=this.WordControl.m_oLogicDocument")
 	wordInitEditorFix = []byte("asc_docs_api.prototype.InitEditor=function(){AscFormat.ExecuteNoHistory(function(){this.WordControl.m_oLogicDocument=new AscCommonWord.CDocument(this.WordControl.m_oDrawingDocument)},this,[],!0),this.WordControl.m_oDrawingDocument.m_oLogicDocument=this.WordControl.m_oLogicDocument")
 
@@ -127,6 +135,7 @@ func patchSDKJS(outDir string) error {
 		// and any document server verifying JWTs rejects every session.
 		{filepath.Join(outDir, "sdkjs", "cell", "sdk-all-min.js"), coauthoringTokenBug, coauthoringTokenFix, false, [][]byte{coauthoringTokenFixSuperseded}},
 
+		{filepath.Join(outDir, "sdkjs", "word", "sdk-all-min.js"), wordSpellWorkerShared, wordSpellWorkerDedicated, false, nil},
 		{filepath.Join(outDir, "sdkjs", "word", "sdk-all-min.js"), wordInitEditorBug, wordInitEditorFix, false, nil},
 		{filepath.Join(outDir, "sdkjs", "word", "sdk-all-min.js"), wordBeforeOpenBug, wordBeforeOpenFix, false, nil},
 		{filepath.Join(outDir, "sdkjs", "word", "sdk-all-min.js"), wordOpenFromBinBug, wordOpenFromBinFix, false, nil},

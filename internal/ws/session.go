@@ -208,14 +208,35 @@ func (s *session) ensureEditorSessionID() string {
 }
 
 func (s *session) resumeEditor(old *session, resumeID string) {
-	old.mu.Lock()
-	opened, userID, index := old.documentOpened, old.userID, old.indexUser
-	old.mu.Unlock()
+	opened, userID, index := old.resumeState()
+	s.applyResumeState(opened, userID, index, resumeID)
+}
 
+// resumeState snapshots the fields a resuming transport inherits from this session.
+func (s *session) resumeState() (bool, string, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.documentOpened, s.userID, s.indexUser = opened, userID, index
+	return s.documentOpened, s.userID, s.indexUser
+}
+
+// applyResumeState installs a resume snapshot (see resumeState) on s.
+func (s *session) applyResumeState(opened bool, userID string, indexUser int, resumeID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.documentOpened, s.userID, s.indexUser = opened, userID, indexUser
 	s.sessionID = resumeID
+}
+
+// isRegistered reports whether the session registry still holds s, so lease
+// cleanup can tell a cleared session from a live one.
+func (s *session) isRegistered() bool {
+	s.mu.Lock()
+	sid := s.eioSID
+	docKey := s.docKey
+	s.mu.Unlock()
+	coauthoringSessions.mu.RLock()
+	defer coauthoringSessions.mu.RUnlock()
+	return coauthoringSessions.sessions[sessionKey(sid, docKey)] == s
 }
 
 func (h *Handler) clearOwnedSessions() {
@@ -223,6 +244,24 @@ func (h *Handler) clearOwnedSessions() {
 	var owned []*session
 	for k, sess := range coauthoringSessions.sessions {
 		if sess.belongsTo(h) {
+			delete(coauthoringSessions.sessions, k)
+			owned = append(owned, sess)
+		}
+	}
+	coauthoringSessions.mu.Unlock()
+	for _, sess := range owned {
+		sess.cancelOpen()
+	}
+	h.clearWriterLeases()
+}
+
+// deleteOwnedSessions drops this handler's sessions for docKey from the
+// registry and cancels any in-flight document opens on them.
+func (h *Handler) deleteOwnedSessions(docKey string) {
+	coauthoringSessions.mu.Lock()
+	var owned []*session
+	for k, sess := range coauthoringSessions.sessions {
+		if sess.docKey == docKey && sess.belongsTo(h) {
 			delete(coauthoringSessions.sessions, k)
 			owned = append(owned, sess)
 		}
@@ -239,9 +278,15 @@ func ResetSessionsForTest() {
 	ClearAllSessions()
 }
 
-// ClearAllSessions drops all in-memory coauthoring sessions.
+// ClearAllSessions drops all in-memory coauthoring sessions and writer leases.
 func ClearAllSessions() {
 	coauthoringSessions.clear()
+	liveHandlers.Range(func(key, _ any) bool {
+		if h, ok := key.(*Handler); ok {
+			h.clearWriterLeases()
+		}
+		return true
+	})
 }
 
 // ClearDocumentSession drops all coauthoring sessions for a document key.
@@ -252,6 +297,12 @@ func ClearDocumentSession(docKey string) {
 	}
 	bumpDocumentConfigEpoch(docKey)
 	coauthoringSessions.deleteAllForDoc(docKey)
+	liveHandlers.Range(func(key, _ any) bool {
+		if h, ok := key.(*Handler); ok {
+			h.ForgetDocument(docKey)
+		}
+		return true
+	})
 }
 
 func (r *sessionRegistry) deleteAllForDoc(docKey string) {

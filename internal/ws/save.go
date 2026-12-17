@@ -176,6 +176,7 @@ func (h *Handler) Stop() {
 	if h == nil {
 		return
 	}
+	defer liveHandlers.Delete(h)
 	if h.Scheduler != nil {
 		h.Scheduler.stop()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

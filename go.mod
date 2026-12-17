@@ -5,8 +5,6 @@ go 1.27.0
 require (
 	github.com/golang-jwt/jwt/v5 v5.2.1
 	github.com/gtsteffaniak/go-cache v1.1.0
-	github.com/gtsteffaniak/go-logger v1.1.0
-	github.com/gtsteffaniak/go-push v0.1.0
 	golang.org/x/sync v0.22.0
 )
 

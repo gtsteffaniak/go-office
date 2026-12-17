@@ -16,6 +16,11 @@ const defaultWriterIdleTimeout = 90 * time.Second
 // writerLease is scoped to a Handler and document revision key. Its lock
 // covers both admission and synchronous dispatch (including journal append).
 // In-flight conversion is tracked separately by the save scheduler.
+//
+// owner is nil while the lease is detached: detachWriter snapshots the
+// resume state below and releases the session so an idle lease does not keep
+// the old session (and its outbox) reachable. The snapshot is consulted only
+// for a detached resume, never while a live owner holds the lease.
 type writerLease struct {
 	mu       sync.Mutex
 	owner    *session
@@ -24,6 +29,10 @@ type writerLease struct {
 	lastSeen time.Time
 	origin   string
 	detached bool
+
+	resumeOpened    bool
+	resumeUserID    string
+	resumeIndexUser int
 }
 
 func (h *Handler) leaseFor(key string) *writerLease {
@@ -40,19 +49,103 @@ func (h *Handler) leaseFor(key string) *writerLease {
 	return lease
 }
 
+// acquireLease returns the registered lease for key with lease.mu held. If
+// the lease was dropped (ForgetDocument or clearWriterLeases) between
+// leaseFor and locking, it retries with the currently registered lease so
+// two leases for one key are never in use at the same time.
+func (h *Handler) acquireLease(key string) *writerLease {
+	for {
+		lease := h.leaseFor(key)
+		lease.mu.Lock()
+		h.writersMu.Lock()
+		registered := h.writers[key] == lease
+		h.writersMu.Unlock()
+		if registered {
+			return lease
+		}
+		lease.mu.Unlock()
+	}
+}
+
+// ForgetDocument drops the writer lease for key, and this handler's sessions
+// for key, unless a live writer still holds the lease. A writer that has
+// detached, idled past the writer timeout, or whose session was cleared no
+// longer blocks the drop. Call it when a document revision is evicted or its
+// sessions are cleared. It reports whether the lease was dropped.
+func (h *Handler) ForgetDocument(key string) bool {
+	if h == nil || key == "" {
+		return false
+	}
+	h.writersMu.Lock()
+	lease := h.writers[key]
+	h.writersMu.Unlock()
+	if lease != nil {
+		lease.mu.Lock()
+		h.expireWriter(lease, time.Now())
+		if lease.owner != nil && !lease.detached && lease.owner.isRegistered() {
+			lease.mu.Unlock()
+			if h.Logger != nil {
+				h.Logger.Debug("writer lease kept for live editor", "key", key)
+			}
+			return false
+		}
+		h.detachWriter(lease)
+		lease.owner = nil
+		h.writersMu.Lock()
+		if h.writers[key] == lease {
+			delete(h.writers, key)
+		}
+		h.writersMu.Unlock()
+		lease.mu.Unlock()
+	}
+	h.deleteOwnedSessions(key)
+	return true
+}
+
+// clearWriterLeases drops every lease held by h and detaches any owners. It
+// is used when the handler's sessions are cleared wholesale (for example by
+// Stop), where no lease may outlive its sessions.
+func (h *Handler) clearWriterLeases() {
+	h.writersMu.Lock()
+	leases := h.writers
+	h.writers = make(map[string]*writerLease)
+	h.writersMu.Unlock()
+	for _, lease := range leases {
+		lease.mu.Lock()
+		h.detachWriter(lease)
+		lease.owner = nil
+		lease.mu.Unlock()
+	}
+}
+
+func (h *Handler) writerTimeout() time.Duration {
+	if h.writerIdleTimeout > 0 {
+		return h.writerIdleTimeout
+	}
+	return defaultWriterIdleTimeout
+}
+
 func (h *Handler) expireWriter(lease *writerLease, now time.Time) {
-	if lease.owner != nil && !lease.detached && now.Sub(lease.lastSeen) >= h.writerIdleTimeout {
+	if lease.owner != nil && !lease.detached && now.Sub(lease.lastSeen) >= h.writerTimeout() {
 		h.detachWriter(lease)
 	}
 }
 
+// detachWriter releases the current owner without dropping the lease, so the
+// same editor can still resume within the idle window. It snapshots the
+// resume state and then clears owner, so the detached lease no longer keeps
+// the old session reachable. Callers hold lease.mu.
 func (h *Handler) detachWriter(lease *writerLease) {
-	if lease.owner != nil && !lease.detached {
-		lease.detached = true
-		lease.owner.setWriter(false)
-		lease.owner.noteDisconnect()
-		lease.owner.cancelOpen()
+	if lease.owner == nil || lease.detached {
+		return
 	}
+	lease.detached = true
+	owner := lease.owner
+	lease.owner = nil
+	lease.resumeOpened, lease.resumeUserID, lease.resumeIndexUser = owner.resumeState()
+	owner.setWriter(false)
+	owner.noteDisconnect()
+	owner.cancelOpen()
 }
 
 func (h *Handler) touchWriter(lease *writerLease, sess *session, now time.Time) {
@@ -98,6 +191,19 @@ func (h *Handler) admitEditor(lease *writerLease, sess *session, req *authReques
 		sess.setWriter(true)
 		return ""
 	}
+	if !view && lease.owner == nil && lease.detached && user == lease.user &&
+		req.SessionID != "" && subtle.ConstantTimeCompare([]byte(req.SessionID), []byte(lease.resumeID)) == 1 {
+		if sess.openInProgress() {
+			return "The previous editor is still opening. Retry shortly."
+		}
+		// The previous owner detached and was released; restore its resume
+		// snapshot instead of reading the old session.
+		sess.applyResumeState(lease.resumeOpened, lease.resumeUserID, lease.resumeIndexUser, lease.resumeID)
+		lease.owner = sess
+		lease.lastSeen, lease.detached = now, false
+		sess.setWriter(true)
+		return ""
+	}
 	if !view && lease.owner != nil && user == lease.user &&
 		req.SessionID != "" && subtle.ConstantTimeCompare([]byte(req.SessionID), []byte(lease.resumeID)) == 1 {
 		if lease.owner.openInProgress() {
@@ -127,7 +233,7 @@ func (h *Handler) admitEditor(lease *writerLease, sess *session, req *authReques
 		return "The edit journal needs recovery before this document can open."
 	}
 	if pending > 0 {
-		if lease.owner != nil && h.Scheduler != nil {
+		if h.Scheduler != nil {
 			// Retry using the previous writer's registered routing, not the
 			// joining client's metadata. The join still fails for this attempt.
 			h.Scheduler.scheduleImmediate(sess.docKey, lease.origin, false)

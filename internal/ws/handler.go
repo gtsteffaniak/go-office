@@ -55,17 +55,24 @@ type HandlerOptions struct {
 	WriterIdleTimeout      time.Duration
 }
 
+// liveHandlers tracks handlers created through New so package-level session
+// clears (ClearDocumentSession, ClearAllSessions) can also drop their writer
+// leases. Stop unregisters a handler.
+var liveHandlers sync.Map // map[*Handler]struct{}
+
 func New(version string, logger *slog.Logger) *Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Handler{
+	h := &Handler{
 		Version:           version,
 		Build:             ParseBuild(version),
 		Logger:            logger,
 		PollHold:          defaultPollHold,
 		writerIdleTimeout: defaultWriterIdleTimeout,
 	}
+	liveHandlers.Store(h, struct{}{})
+	return h
 }
 
 // NewWithOptions creates a coauthoring handler.
@@ -209,8 +216,6 @@ func (h *Handler) servePolling(w http.ResponseWriter, r *http.Request, docKey st
 		_, _ = w.Write([]byte(`{"code":1,"message":"Session ID unknown"}`))
 		return
 	}
-	lease := h.leaseFor(docKey)
-
 	if r.Method == http.MethodPost {
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<20))
 		if err != nil {
@@ -220,7 +225,7 @@ func (h *Handler) servePolling(w http.ResponseWriter, r *http.Request, docKey st
 		if h.Debug {
 			h.Logger.Debug("coauthoring message", "key", docKey, "types", packetTypes(parsePostPackets(string(body))))
 		}
-		lease.mu.Lock()
+		lease := h.acquireLease(docKey)
 		defer lease.mu.Unlock()
 		h.touchWriter(lease, sess, time.Now())
 		for _, packet := range parsePostPackets(string(body)) {
@@ -279,7 +284,7 @@ func (h *Handler) servePolling(w http.ResponseWriter, r *http.Request, docKey st
 		return
 	}
 
-	lease.mu.Lock()
+	lease := h.acquireLease(docKey)
 	h.touchWriter(lease, sess, time.Now())
 	lease.mu.Unlock()
 	if packets := sess.waitForPackets(r.Context(), h.pollHoldDuration()); len(packets) > 0 {

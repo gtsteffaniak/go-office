@@ -60,7 +60,12 @@ func New(store Storage, opts Options) (*Server, error) {
 			s.cacheDir(),
 			opts.CacheTTL,
 			opts.CacheMaxEntries,
-			func(docKey string) { s.sessions.Delete(docKey) },
+			func(docKey string) {
+				s.sessions.Delete(docKey)
+				if s.coauthoring != nil {
+					s.coauthoring.ForgetDocument(docKey)
+				}
+			},
 		)
 		s.cacheJanitor.start()
 	}
